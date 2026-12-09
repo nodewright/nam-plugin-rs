@@ -1,0 +1,22 @@
+[package]
+name = "nam-dsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hound.workspace = true
+libm.workspace = true
+nam-rs.workspace = true
+realfft.workspace = true
+rtrb.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+assert_no_alloc.workspace = true
+serde_json.workspace = true
+sha2.workspace = true

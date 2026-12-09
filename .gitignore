@@ -1,0 +1,7 @@
+/target/
+**/*.rs.bk
+*.swp
+*.nam
+*.wav
+*.carxp
+.DS_Store

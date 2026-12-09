@@ -1,0 +1,25 @@
+//! Pure-Rust real-time DSP engine for Neural Amp Modeler (NAM) plugins.
+//!
+//! All heap allocations, file I/O, JSON parsing, FFT planning, and model
+//! prewarming occur exclusively on background worker threads or during
+//! `prepare()`. Audio processing callbacks are lock-free and allocation-free.
+
+pub mod calibration;
+pub mod dc_blocker;
+pub mod engine;
+pub mod gate;
+pub mod ir;
+pub mod loader;
+
+#[cfg(kani)]
+mod kani_proofs;
+
+pub use calibration::{
+    DEFAULT_LOUDNESS_MAX_BOOST_DB, GearType, MAX_TRIM_DB, MIN_TRIM_DB, ModelSummary,
+    SCARLETT_SOLO_3RD_GEN_MAX_DBU, TARGET_LOUDNESS_DB, compute_auto_input_trim_db,
+    compute_auto_loudness_trim_db, db_to_linear, dc_blocker_pole, gear_type_includes_cab,
+    is_sample_rate_mismatch, parse_gear_type, should_auto_bypass_ir,
+};
+pub use engine::{DspParams, EngineSnapshot, IrStatus, NamEngine};
+pub use ir::{CabinetIr, IR_PARTITION_SIZE, MAX_IR_SAMPLES};
+pub use loader::{AssetError, AssetKind, LoaderHandle, LoaderStatus};

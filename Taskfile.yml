@@ -1,0 +1,51 @@
+version: "3"
+
+env:
+  CARGO_TERM_COLOR: auto
+
+tasks:
+  fmt:
+    desc: Check Rust formatting across workspace
+    cmds:
+      - cargo fmt --all -- --check
+
+  lint:
+    desc: Run strict Clippy checks across all workspace targets
+    cmds:
+      - cargo clippy --workspace --all-targets -- -D warnings
+
+  test:
+    desc: Run unit, lock-free RT allocation, and regression conformance tests
+    cmds:
+      - cargo test --workspace
+
+  proof:
+    desc: Run Kani formal verification proofs for nam-dsp
+    cmds:
+      - cargo kani --package nam-dsp
+
+  bundle:
+    desc: Build release VST3, CLAP, and LV2 plugin bundles
+    cmds:
+      - cargo xtask bundle nam_plugin --release
+      - cargo build --release --package nam-lv2
+
+  install:
+    desc: Install VST3, CLAP, and LV2 bundles into user-space plugin directories
+    deps: [bundle]
+    cmds:
+      - mkdir -p ~/.vst3 ~/.clap ~/.lv2/nam_plugin_rs.lv2
+      - rm -rf ~/.vst3/nam_plugin.vst3 ~/.vst3/nam_plugin_rs.vst3 ~/.vst3/nam-plugin-rs.vst3 ~/.clap/nam_plugin.clap ~/.clap/nam_plugin_rs.clap ~/.clap/nam-plugin-rs.clap
+      - cp -r target/bundled/nam_plugin.vst3 ~/.vst3/nam_plugin.vst3
+      - cp target/bundled/nam_plugin.clap ~/.clap/nam_plugin.clap
+      - cp target/release/libnam_lv2.so ~/.lv2/nam_plugin_rs.lv2/nam_plugin_rs.so
+      - cp crates/nam-lv2/ttl/manifest.ttl crates/nam-lv2/ttl/nam_plugin_rs.ttl ~/.lv2/nam_plugin_rs.lv2/
+
+  check:
+    desc: Run full verification gate (fmt, lint, test, Kani proofs, release bundle)
+    cmds:
+      - task: fmt
+      - task: lint
+      - task: test
+      - task: proof
+      - task: bundle
