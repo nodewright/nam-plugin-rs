@@ -1,8 +1,11 @@
 //! Complete lock-free real-time DSP processing engine.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
+use crate::cab_filter::{
+    CabFilter, DEFAULT_CAB_HPF_HZ, DEFAULT_CAB_LPF_HZ, compute_ir_blend_weights,
+};
 use crate::calibration::{
     DEFAULT_LOUDNESS_MAX_BOOST_DB, SCARLETT_SOLO_3RD_GEN_MAX_DBU, TARGET_LOUDNESS_DB,
     compute_auto_input_trim_db, compute_auto_loudness_trim_db, db_to_linear, should_auto_bypass_ir,
@@ -11,7 +14,7 @@ use crate::dc_blocker::DcBlocker;
 use crate::gate::NoiseGate;
 use crate::ir::CabinetIr;
 use crate::loader::{
-    LoadedAsset, LoadedIr, LoadedModel, LoaderHandle, RetiredAsset, spawn_loader_pair,
+    LoadedAsset, LoadedIr, LoadedModel, LoaderHandle, RetiredAsset, Slot, spawn_loader_pair,
 };
 
 /// Real-time cabinet IR operational state reported lock-free via atomics.
@@ -43,6 +46,7 @@ pub struct EngineTelemetry {
     output_peak_bits: AtomicU32,
     ir_status: AtomicU8,
     active_slimmable_index: AtomicU8,
+    active_slot_b: AtomicBool,
 }
 
 /// Plain-value snapshot of real-time telemetry for UI display.
@@ -52,6 +56,7 @@ pub struct EngineSnapshot {
     pub output_peak_linear: f32,
     pub ir_status: IrStatus,
     pub active_slimmable_index: usize,
+    pub active_slot_b: bool,
 }
 
 impl EngineTelemetry {
@@ -79,6 +84,11 @@ impl EngineTelemetry {
             .store(clamped, Ordering::Relaxed);
     }
 
+    #[inline]
+    fn set_active_slot_b(&self, slot_b: bool) {
+        self.active_slot_b.store(slot_b, Ordering::Relaxed);
+    }
+
     #[must_use]
     pub fn snapshot(&self) -> EngineSnapshot {
         EngineSnapshot {
@@ -88,6 +98,7 @@ impl EngineTelemetry {
             active_slimmable_index: usize::from(
                 self.active_slimmable_index.load(Ordering::Relaxed),
             ),
+            active_slot_b: self.active_slot_b.load(Ordering::Relaxed),
         }
     }
 }
@@ -109,6 +120,11 @@ pub struct DspParams {
     pub ir_enabled: bool,
     pub ir_auto_bypass: bool,
     pub dc_blocker_enabled: bool,
+    pub active_slot_b: bool,
+    pub ir_blend: f32,
+    pub cab_filter_enabled: bool,
+    pub cab_hpf_hz: f32,
+    pub cab_lpf_hz: f32,
 }
 
 impl Default for DspParams {
@@ -127,17 +143,26 @@ impl Default for DspParams {
             ir_enabled: true,
             ir_auto_bypass: true,
             dc_blocker_enabled: true,
+            active_slot_b: false,
+            ir_blend: 0.0,
+            cab_filter_enabled: false,
+            cab_hpf_hz: DEFAULT_CAB_HPF_HZ,
+            cab_lpf_hz: DEFAULT_CAB_LPF_HZ,
         }
     }
 }
 
-/// Complete real-time NAM + Calibration + Gate + Zero-Latency UPOLA IR + DC Blocker engine.
+/// Complete real-time NAM + Calibration + Gate + Zero-Latency UPOLA IR + Cab Filter + DC Blocker engine.
 pub struct NamEngine {
     active_model: Option<Box<LoadedModel>>,
+    active_model_b: Option<Box<LoadedModel>>,
     active_ir: Option<Box<LoadedIr>>,
+    active_ir_b: Option<Box<LoadedIr>>,
     gate: NoiseGate,
+    cab_filter: CabFilter,
     dc_blocker: DcBlocker,
     scratch: Vec<f32>,
+    ir_b_scratch: Vec<f32>,
     asset_rx: rtrb::Consumer<LoadedAsset>,
     retired_tx: rtrb::Producer<RetiredAsset>,
     telemetry: Arc<EngineTelemetry>,
@@ -149,12 +174,17 @@ impl NamEngine {
     pub fn new(sample_rate: f64, max_block_size: usize) -> (Self, LoaderHandle) {
         let (handle, asset_rx, retired_tx) = spawn_loader_pair(16);
         let sr_f32 = sample_rate.clamp(8_000.0, 384_000.0) as f32;
+        let cap = max_block_size.max(64);
         let engine = Self {
             active_model: None,
+            active_model_b: None,
             active_ir: None,
+            active_ir_b: None,
             gate: NoiseGate::new(sr_f32),
+            cab_filter: CabFilter::new(sr_f32),
             dc_blocker: DcBlocker::new(sr_f32),
-            scratch: vec![0.0_f32; max_block_size.max(64)],
+            scratch: vec![0.0_f32; cap],
+            ir_b_scratch: vec![0.0_f32; cap],
             asset_rx,
             retired_tx,
             telemetry: Arc::new(EngineTelemetry::default()),
@@ -171,15 +201,25 @@ impl NamEngine {
     pub fn prepare(&mut self, sample_rate: f64, max_block_size: usize) {
         let sr_f32 = sample_rate.clamp(8_000.0, 384_000.0) as f32;
         self.gate.prepare(sr_f32);
+        self.cab_filter.prepare(sr_f32);
         self.dc_blocker.prepare(sr_f32);
         if self.scratch.len() < max_block_size {
             self.scratch.resize(max_block_size, 0.0);
         }
+        if self.ir_b_scratch.len() < max_block_size {
+            self.ir_b_scratch.resize(max_block_size, 0.0);
+        }
         if let Some(ref mut loaded) = self.active_model {
             loaded.model.reset();
         }
+        if let Some(ref mut loaded_b) = self.active_model_b {
+            loaded_b.model.reset();
+        }
         if let Some(ref mut loaded_ir) = self.active_ir {
             loaded_ir.ir.reset();
+        }
+        if let Some(ref mut loaded_ir_b) = self.active_ir_b {
+            loaded_ir_b.ir.reset();
         }
     }
 
@@ -187,36 +227,69 @@ impl NamEngine {
     #[inline]
     pub fn reset(&mut self) {
         self.gate.reset();
+        self.cab_filter.reset();
         self.dc_blocker.reset();
         if let Some(ref mut loaded) = self.active_model {
             loaded.model.reset();
         }
+        if let Some(ref mut loaded_b) = self.active_model_b {
+            loaded_b.model.reset();
+        }
         if let Some(ref mut loaded_ir) = self.active_ir {
             loaded_ir.ir.reset();
         }
+        if let Some(ref mut loaded_ir_b) = self.active_ir_b {
+            loaded_ir_b.ir.reset();
+        }
     }
 
-    /// Directly installs a pre-loaded model (intended for LV2 worker_response or tests).
-    /// Returns any displaced model so the caller drops it off the RT thread.
+    /// Directly installs a pre-loaded model into Slot A (for LV2 worker or tests).
     #[inline]
     pub fn swap_model_direct(
         &mut self,
         next: Option<Box<LoadedModel>>,
     ) -> Option<Box<LoadedModel>> {
-        let prev = self.active_model.take();
+        self.swap_model_slot_direct(Slot::A, next)
+    }
+
+    /// Directly installs a pre-loaded model into the given slot without dropping on RT.
+    #[inline]
+    pub fn swap_model_slot_direct(
+        &mut self,
+        slot: Slot,
+        next: Option<Box<LoadedModel>>,
+    ) -> Option<Box<LoadedModel>> {
+        let target = match slot {
+            Slot::A => &mut self.active_model,
+            Slot::B => &mut self.active_model_b,
+        };
+        let prev = target.take();
         if let Some(ref m) = next {
             self.telemetry.set_slimmable_index(m.active_slimmable_index);
         }
-        self.active_model = next;
+        *target = next;
         prev
     }
 
-    /// Directly installs a pre-loaded IR (intended for LV2 worker_response or tests).
-    /// Returns any displaced IR so the caller drops it off the RT thread.
+    /// Directly installs a pre-loaded IR into Slot A (for LV2 worker or tests).
     #[inline]
     pub fn swap_ir_direct(&mut self, next: Option<Box<LoadedIr>>) -> Option<Box<LoadedIr>> {
-        let prev = self.active_ir.take();
-        self.active_ir = next;
+        self.swap_ir_slot_direct(Slot::A, next)
+    }
+
+    /// Directly installs a pre-loaded IR into the given slot without dropping on RT.
+    #[inline]
+    pub fn swap_ir_slot_direct(
+        &mut self,
+        slot: Slot,
+        next: Option<Box<LoadedIr>>,
+    ) -> Option<Box<LoadedIr>> {
+        let target = match slot {
+            Slot::A => &mut self.active_ir,
+            Slot::B => &mut self.active_ir_b,
+        };
+        let prev = target.take();
+        *target = next;
         prev
     }
 
@@ -225,26 +298,42 @@ impl NamEngine {
     pub fn poll_loader_updates(&mut self) {
         while let Ok(asset) = self.asset_rx.pop() {
             match asset {
-                LoadedAsset::Model(next) => {
+                LoadedAsset::Model(slot, next) => {
                     self.telemetry
                         .set_slimmable_index(next.active_slimmable_index);
-                    if let Some(old) = self.active_model.replace(next) {
+                    let target = match slot {
+                        Slot::A => &mut self.active_model,
+                        Slot::B => &mut self.active_model_b,
+                    };
+                    if let Some(old) = target.replace(next) {
                         self.retire_model(old);
                     }
                 }
-                LoadedAsset::ClearedModel => {
-                    if let Some(old) = self.active_model.take() {
+                LoadedAsset::ClearedModel(slot) => {
+                    let target = match slot {
+                        Slot::A => &mut self.active_model,
+                        Slot::B => &mut self.active_model_b,
+                    };
+                    if let Some(old) = target.take() {
                         self.retire_model(old);
                     }
                     self.telemetry.set_slimmable_index(0);
                 }
-                LoadedAsset::Ir(next) => {
-                    if let Some(old) = self.active_ir.replace(next) {
+                LoadedAsset::Ir(slot, next) => {
+                    let target = match slot {
+                        Slot::A => &mut self.active_ir,
+                        Slot::B => &mut self.active_ir_b,
+                    };
+                    if let Some(old) = target.replace(next) {
                         self.retire_ir(old);
                     }
                 }
-                LoadedAsset::ClearedIr => {
-                    if let Some(old) = self.active_ir.take() {
+                LoadedAsset::ClearedIr(slot) => {
+                    let target = match slot {
+                        Slot::A => &mut self.active_ir,
+                        Slot::B => &mut self.active_ir_b,
+                    };
+                    if let Some(old) = target.take() {
                         self.retire_ir(old);
                     }
                 }
@@ -273,6 +362,7 @@ impl NamEngine {
     #[inline]
     pub fn process_mono_in_place(&mut self, samples: &mut [f32], params: &DspParams) {
         self.poll_loader_updates();
+        self.telemetry.set_active_slot_b(params.active_slot_b);
 
         let mut in_peak = 0.0_f32;
         for &s in samples.iter() {
@@ -294,7 +384,13 @@ impl NamEngine {
                 .process_in_place(samples, params.gate_threshold_db);
         }
 
-        let (auto_in_db, auto_out_db, effective_includes_cab) = match self.active_model.as_ref() {
+        let active_model_ref = if params.active_slot_b {
+            self.active_model_b.as_ref()
+        } else {
+            self.active_model.as_ref()
+        };
+
+        let (auto_in_db, auto_out_db, effective_includes_cab) = match active_model_ref {
             Some(loaded) => {
                 let in_db = if params.auto_calibrate_input {
                     compute_auto_input_trim_db(
@@ -324,7 +420,12 @@ impl NamEngine {
             *s = x * total_in_gain;
         }
 
-        if let Some(ref mut loaded) = self.active_model {
+        let active_model_mut = if params.active_slot_b {
+            self.active_model_b.as_mut()
+        } else {
+            self.active_model.as_mut()
+        };
+        if let Some(loaded) = active_model_mut {
             if let Some(slim) = loaded.model.as_slimmable_mut() {
                 let scale = params.quality_scale.clamp(0.0, 1.0);
                 slim.set_slim_size_and_reset(scale);
@@ -333,6 +434,8 @@ impl NamEngine {
                     .set_slimmable_index(loaded.active_slimmable_index);
             }
             loaded.model.process_buffer(samples);
+        } else {
+            self.telemetry.set_slimmable_index(0);
         }
 
         let total_out_gain = db_to_linear(params.output_trim_db + auto_out_db);
@@ -341,20 +444,51 @@ impl NamEngine {
             *s = x * total_out_gain;
         }
 
-        let ir_status = match (&mut self.active_ir, params.ir_enabled) {
-            (None, _) => IrStatus::Empty,
-            (Some(_), false) => IrStatus::Disabled,
-            (Some(_), true)
+        let (w_a, w_b) = compute_ir_blend_weights(params.ir_blend);
+        let ir_status = match (
+            &mut self.active_ir,
+            &mut self.active_ir_b,
+            params.ir_enabled,
+        ) {
+            (None, None, _) => IrStatus::Empty,
+            (_, _, false) => IrStatus::Disabled,
+            (_, _, true)
                 if should_auto_bypass_ir(params.ir_auto_bypass, effective_includes_cab) =>
             {
                 IrStatus::AutoBypassedAmpCab
             }
-            (Some(loaded_ir), true) => {
-                loaded_ir.ir.process_in_place(samples);
+            (Some(loaded_a), None, true) => {
+                loaded_a.ir.process_in_place(samples);
+                IrStatus::Active
+            }
+            (None, Some(loaded_b), true) => {
+                loaded_b.ir.process_in_place(samples);
+                IrStatus::Active
+            }
+            (Some(loaded_a), Some(_), true) if w_b <= 1.0e-6 => {
+                loaded_a.ir.process_in_place(samples);
+                IrStatus::Active
+            }
+            (Some(loaded_a), Some(loaded_b), true) => {
+                let chunk_cap = self.ir_b_scratch.len().max(1);
+                for chunk in samples.chunks_mut(chunk_cap) {
+                    let len = chunk.len();
+                    self.ir_b_scratch[..len].copy_from_slice(chunk);
+                    loaded_a.ir.process_in_place(chunk);
+                    loaded_b.ir.process_in_place(&mut self.ir_b_scratch[..len]);
+                    for i in 0..len {
+                        chunk[i] = w_a * chunk[i] + w_b * self.ir_b_scratch[i];
+                    }
+                }
                 IrStatus::Active
             }
         };
         self.telemetry.set_ir_status(ir_status);
+
+        if params.cab_filter_enabled {
+            self.cab_filter
+                .process_in_place(samples, params.cab_hpf_hz, params.cab_lpf_hz);
+        }
 
         if params.dc_blocker_enabled {
             self.dc_blocker.process_in_place(samples);
@@ -405,19 +539,21 @@ impl NamEngine {
 
     #[inline]
     fn update_ir_status_metric(&self, params: &DspParams) {
-        let effective_includes_cab = self
-            .active_model
-            .as_ref()
-            .is_some_and(|m| m.summary.effective_includes_cab);
-        let status = match (&self.active_ir, params.ir_enabled) {
-            (None, _) => IrStatus::Empty,
-            (Some(_), false) => IrStatus::Disabled,
-            (Some(_), true)
-                if should_auto_bypass_ir(params.ir_auto_bypass, effective_includes_cab) =>
-            {
-                IrStatus::AutoBypassedAmpCab
-            }
-            (Some(_), true) => IrStatus::Active,
+        let model_ref = if params.active_slot_b {
+            self.active_model_b.as_ref()
+        } else {
+            self.active_model.as_ref()
+        };
+        let effective_includes_cab = model_ref.is_some_and(|m| m.summary.effective_includes_cab);
+        let has_any_ir = self.active_ir.is_some() || self.active_ir_b.is_some();
+        let status = if !has_any_ir {
+            IrStatus::Empty
+        } else if !params.ir_enabled {
+            IrStatus::Disabled
+        } else if should_auto_bypass_ir(params.ir_auto_bypass, effective_includes_cab) {
+            IrStatus::AutoBypassedAmpCab
+        } else {
+            IrStatus::Active
         };
         self.telemetry.set_ir_status(status);
     }

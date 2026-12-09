@@ -1,12 +1,11 @@
 //! `nih_plug_egui` studio editor for `nam-plugin-rs`.
 
-use std::fs::File;
-use std::io::BufReader;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use nam_dsp::engine::EngineTelemetry;
+use nam_dsp::loader::Slot;
 use nam_dsp::{
     IrStatus, LoaderHandle, TARGET_LOUDNESS_DB, compute_auto_input_trim_db,
     compute_auto_loudness_trim_db,
@@ -14,40 +13,13 @@ use nam_dsp::{
 use nih_plug::prelude::*;
 use nih_plug_egui::egui::{self, Color32, RichText};
 use nih_plug_egui::{create_egui_editor, widgets};
-use serde::Deserialize;
 
-use crate::NamPluginParams;
-
-const SOUND_KITS_PATH: &str = "/home/nanoninja/Music/Templates/sound-kits.json";
-
-#[derive(Deserialize)]
-struct SoundKitsFile {
-    kits: Vec<SoundKitPreset>,
-}
-
-#[derive(Clone, Deserialize)]
-struct SoundKitPreset {
-    id: String,
-    name: String,
-    style: String,
-    nam_path: String,
-    ir_path: String,
-    gate_enabled: bool,
-}
+use crate::presets::{SoundKitPreset, load_sound_kits};
+use crate::{NamPluginParams, PersistedPath};
 
 struct EditorState {
     kits: Vec<SoundKitPreset>,
     selected_kit: Option<usize>,
-}
-
-fn load_sound_kits() -> Vec<SoundKitPreset> {
-    let path = Path::new(SOUND_KITS_PATH);
-    let Ok(file) = File::open(path) else {
-        return Vec::new();
-    };
-    serde_json::from_reader::<_, SoundKitsFile>(BufReader::new(file))
-        .map(|doc| doc.kits)
-        .unwrap_or_default()
 }
 
 pub fn create_editor(
@@ -78,9 +50,9 @@ pub fn create_editor(
             let rt_snap = telemetry.snapshot();
 
             egui::CentralPanel::default().show(egui_ctx, |ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 5.0);
 
-                // Top Bar: Title, Sound Kit Recall, Bypass
+                // Top Bar: Title, A/B Compare, Sound Kit Recall, Bypass
                 ui.horizontal(|ui| {
                     ui.heading(
                         RichText::new("NAM-RS")
@@ -88,12 +60,33 @@ pub fn create_editor(
                             .color(Color32::from_rgb(72, 224, 210)),
                     );
                     ui.label(
-                        RichText::new("Pure-Rust Neural Amp Modeler")
+                        RichText::new("Pure-Rust Studio")
                             .color(Color32::from_rgb(156, 166, 182)),
                     );
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         param_toggle(ui, setter, &params.bypass, "BYPASS");
+
+                        let slot_b_active = rt_snap.active_slot_b;
+                        let ab_label = if slot_b_active {
+                            "Compare: SLOT B (-18 dB)"
+                        } else {
+                            "Compare: SLOT A (-18 dB)"
+                        };
+                        let ab_color = if slot_b_active {
+                            Color32::from_rgb(255, 190, 72)
+                        } else {
+                            Color32::from_rgb(72, 224, 210)
+                        };
+                        if ui
+                            .button(RichText::new(ab_label).strong().color(ab_color))
+                            .clicked()
+                        {
+                            let next = !params.active_slot_b.value();
+                            setter.begin_set_parameter(&params.active_slot_b);
+                            setter.set_parameter(&params.active_slot_b, next);
+                            setter.end_set_parameter(&params.active_slot_b);
+                        }
 
                         if !state.kits.is_empty() {
                             let label = state
@@ -105,7 +98,7 @@ pub fn create_editor(
                                 );
                             egui::ComboBox::from_id_salt("sound_kit_picker")
                                 .selected_text(label)
-                                .width(220.0)
+                                .width(200.0)
                                 .show_ui(ui, |ui| {
                                     for idx in 0..state.kits.len() {
                                         let kit = &state.kits[idx];
@@ -131,7 +124,7 @@ pub fn create_editor(
 
                 ui.separator();
 
-                // Model & Cabinet IR Row
+                // Dual-Slot Model & Dual-Slot Cabinet IR Row
                 ui.columns(2, |cols| {
                     draw_model_panel(&mut cols[0], &params, &loader, &status, &rt_snap, host_sr);
                     draw_ir_panel(
@@ -172,7 +165,7 @@ pub fn create_editor(
                             setter,
                         ));
 
-                        // Col 2: A2 Slimmable & Calibration Readout
+                        // Col 2: A2 Slimmable & Active Slot Calibration
                         cols[1].label(RichText::new("Model Quality & Gain").strong());
                         cols[1].label("A2 Slimmable Quality");
                         cols[1].add(widgets::ParamSlider::for_param(
@@ -185,7 +178,12 @@ pub fn create_editor(
                             &params.dc_blocker_enabled,
                             "DC Blocker",
                         );
-                        if let Some(ref ms) = status.model_summary {
+                        let active_summary = if rt_snap.active_slot_b {
+                            status.model_b_summary.as_ref()
+                        } else {
+                            status.model_summary.as_ref()
+                        };
+                        if let Some(ms) = active_summary {
                             let auto_in = if params.auto_calibrate_input.value() {
                                 compute_auto_input_trim_db(
                                     params.interface_headroom_dbu.value(),
@@ -204,11 +202,16 @@ pub fn create_editor(
                                 0.0
                             };
                             cols[1].label(format!(
-                                "Applied Auto Trim: In {:+.2} dB | Out {:+.2} dB",
-                                auto_in, auto_out
+                                "Active Trim ({}): In {:+.2} dB | Out {:+.2} dB",
+                                if rt_snap.active_slot_b { "B" } else { "A" },
+                                auto_in,
+                                auto_out
                             ));
                         } else {
-                            cols[1].label("No model loaded (passthrough)");
+                            cols[1].label(format!(
+                                "Slot {} empty (passthrough)",
+                                if rt_snap.active_slot_b { "B" } else { "A" }
+                            ));
                         }
 
                         // Col 3: Output & Loudness Normalization
@@ -232,16 +235,99 @@ pub fn create_editor(
                     });
                 });
 
-                ui.add_space(4.0);
-
-                // Bottom Meters
+                // Bottom Meters + Collapsible MIDI Footswitch Legend
                 ui.columns(2, |cols| {
                     draw_peak_meter(&mut cols[0], "Input", rt_snap.input_peak_linear);
                     draw_peak_meter(&mut cols[1], "Output", rt_snap.output_peak_linear);
                 });
+
+                egui::CollapsingHeader::new("MIDI Footswitch Map (PC / CC 20-27)")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(
+                                "PC 0..127 / CC 27: Sound Kit | CC 20: Slot A/B | CC 21: Gate | CC 22: Cab IR | CC 23: Cab Filter | CC 24: A2 Slim | CC 25: IR Blend | CC 26: Bypass",
+                            )
+                            .small()
+                            .color(Color32::from_rgb(168, 178, 196)),
+                        );
+                    });
             });
         },
     )
+}
+
+struct ModelSlotView<'a> {
+    slot: Slot,
+    label: &'a str,
+    is_active: bool,
+    persisted: &'a PersistedPath,
+    summary: Option<&'a nam_dsp::ModelSummary>,
+    error: Option<&'a str>,
+    active_slimmable_index: usize,
+}
+
+fn draw_model_slot(
+    ui: &mut egui::Ui,
+    view: ModelSlotView<'_>,
+    loader: &LoaderHandle,
+    host_sr: f64,
+) {
+    ui.horizontal(|ui| {
+        let color = if view.is_active {
+            Color32::from_rgb(72, 224, 210)
+        } else {
+            Color32::from_rgb(156, 166, 182)
+        };
+        ui.label(RichText::new(view.label).strong().color(color));
+        if ui.button("Load...").clicked()
+            && let Some(picked) = rfd::FileDialog::new()
+                .add_filter("NAM Capture", &["nam"])
+                .pick_file()
+        {
+            view.persisted.update(picked.to_string_lossy().into_owned());
+            loader.request_load_model_slot(view.slot, &picked, host_sr);
+        }
+        if ui.button("Clear").clicked() {
+            view.persisted.update(String::new());
+            loader.request_unload_model_slot(view.slot);
+        }
+    });
+
+    if let Some(ms) = view.summary {
+        let filename = ms
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        ui.label(RichText::new(filename).strong().color(Color32::WHITE));
+        let gear = ms.gear_type_raw.as_deref().unwrap_or("unspecified");
+        ui.label(format!(
+            "v{} | {} | gear={} | cab_baked={}",
+            ms.version, ms.architecture, gear, ms.effective_includes_cab
+        ));
+        if view.is_active && ms.slimmable {
+            ui.label(format!(
+                "Slimmable A2: tier {}/{}",
+                view.active_slimmable_index + 1,
+                ms.slimmable_submodels
+            ));
+        }
+        if ms.sample_rate_mismatch {
+            ui.label(
+                RichText::new(format!(
+                    "WARNING: {:.0} Hz != host {:.0} Hz",
+                    ms.expected_sample_rate, ms.host_sample_rate
+                ))
+                .color(Color32::from_rgb(255, 196, 64)),
+            );
+        }
+    } else {
+        ui.label(RichText::new("Empty").weak());
+    }
+    if let Some(err) = view.error {
+        ui.label(RichText::new(err).color(Color32::LIGHT_RED));
+    }
 }
 
 fn draw_model_panel(
@@ -253,59 +339,96 @@ fn draw_model_panel(
     host_sr: f64,
 ) {
     egui::Frame::group(ui.style()).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("NAM Capture (.nam)").strong());
-            if ui.button("Load .nam...").clicked()
-                && let Some(picked) = rfd::FileDialog::new()
-                    .add_filter("NAM Capture", &["nam"])
-                    .pick_file()
-            {
-                let path_str = picked.to_string_lossy().into_owned();
-                params.model_path.update(path_str);
-                loader.request_load_model(&picked, host_sr);
-            }
-            if ui.button("Clear").clicked() {
-                params.model_path.update(String::new());
-                loader.request_unload_model();
-            }
-        });
+        ui.label(RichText::new("NAM Captures (.nam A / B)").strong());
+        draw_model_slot(
+            ui,
+            ModelSlotView {
+                slot: Slot::A,
+                label: if !rt_snap.active_slot_b {
+                    "[A] ACTIVE"
+                } else {
+                    "[A]"
+                },
+                is_active: !rt_snap.active_slot_b,
+                persisted: &params.model_path,
+                summary: status.model_summary.as_ref(),
+                error: status.model_error.as_deref(),
+                active_slimmable_index: rt_snap.active_slimmable_index,
+            },
+            loader,
+            host_sr,
+        );
+        ui.separator();
+        draw_model_slot(
+            ui,
+            ModelSlotView {
+                slot: Slot::B,
+                label: if rt_snap.active_slot_b {
+                    "[B] ACTIVE"
+                } else {
+                    "[B]"
+                },
+                is_active: rt_snap.active_slot_b,
+                persisted: &params.model_b_path,
+                summary: status.model_b_summary.as_ref(),
+                error: status.model_b_error.as_deref(),
+                active_slimmable_index: rt_snap.active_slimmable_index,
+            },
+            loader,
+            host_sr,
+        );
+    });
+}
 
-        if let Some(ref ms) = status.model_summary {
-            let filename = ms
-                .path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            ui.label(RichText::new(filename).strong().color(Color32::WHITE));
-            let gear = ms.gear_type_raw.as_deref().unwrap_or("unspecified");
-            ui.label(format!(
-                "v{} | {} | gear={} | cab_baked={}",
-                ms.version, ms.architecture, gear, ms.effective_includes_cab
-            ));
-            if ms.slimmable {
-                ui.label(format!(
-                    "Slimmable A2: active tier {}/{}",
-                    rt_snap.active_slimmable_index + 1,
-                    ms.slimmable_submodels
-                ));
-            }
-            if ms.sample_rate_mismatch {
-                ui.label(
-                    RichText::new(format!(
-                        "WARNING: Model expects {:.0} Hz, host is {:.0} Hz",
-                        ms.expected_sample_rate, ms.host_sample_rate
-                    ))
-                    .color(Color32::from_rgb(255, 196, 64)),
-                );
-            }
-        } else {
-            ui.label(RichText::new("No .nam file loaded").weak());
+struct IrSlotView<'a> {
+    slot: Slot,
+    label: &'a str,
+    persisted: &'a PersistedPath,
+    summary: Option<&'a nam_dsp::ir::IrSummary>,
+    error: Option<&'a str>,
+}
+
+fn draw_ir_slot(ui: &mut egui::Ui, view: IrSlotView<'_>, loader: &LoaderHandle, host_sr: f64) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(view.label).strong());
+        if ui.button("Load IR...").clicked()
+            && let Some(picked) = rfd::FileDialog::new()
+                .add_filter("WAV Impulse Response", &["wav"])
+                .pick_file()
+        {
+            view.persisted.update(picked.to_string_lossy().into_owned());
+            loader.request_load_ir_slot(view.slot, &picked, host_sr.round().max(1.0) as u32);
         }
-
-        if let Some(ref err) = status.model_error {
-            ui.label(RichText::new(err).color(Color32::LIGHT_RED));
+        if ui.button("Clear").clicked() {
+            view.persisted.update(String::new());
+            loader.request_unload_ir_slot(view.slot);
         }
     });
+    if let Some(ir) = view.summary {
+        let filename = ir
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        ui.label(format!(
+            "{} ({:.0} ms @ {} Hz, {:+.1} dB)",
+            filename, ir.duration_ms, ir.sample_rate, ir.energy_gain_db
+        ));
+        if ir.sample_rate_mismatch {
+            ui.label(
+                RichText::new(format!(
+                    "WARNING: IR {} Hz != host {} Hz",
+                    ir.sample_rate, ir.host_sample_rate
+                ))
+                .color(Color32::from_rgb(255, 196, 64)),
+            );
+        }
+    } else {
+        ui.label(RichText::new("Empty").weak());
+    }
+    if let Some(err) = view.error {
+        ui.label(RichText::new(err).color(Color32::LIGHT_RED));
+    }
 }
 
 fn draw_ir_panel(
@@ -319,25 +442,9 @@ fn draw_ir_panel(
 ) {
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Cabinet IR (.wav, 0-lat FFT)").strong());
-            if ui.button("Load IR...").clicked()
-                && let Some(picked) = rfd::FileDialog::new()
-                    .add_filter("WAV Impulse Response", &["wav"])
-                    .pick_file()
-            {
-                let path_str = picked.to_string_lossy().into_owned();
-                params.ir_path.update(path_str);
-                loader.request_load_ir(&picked, host_sr.round().max(1.0) as u32);
-            }
-            if ui.button("Clear").clicked() {
-                params.ir_path.update(String::new());
-                loader.request_unload_ir();
-            }
-        });
-
-        ui.horizontal(|ui| {
-            param_toggle(ui, setter, &params.ir_enabled, "IR Enabled");
-            param_toggle(ui, setter, &params.ir_auto_bypass, "Auto-Bypass amp_cab");
+            ui.label(RichText::new("Cabinet IR Blend & Filters").strong());
+            param_toggle(ui, setter, &params.ir_enabled, "IR On");
+            param_toggle(ui, setter, &params.ir_auto_bypass, "Auto-Bypass");
         });
 
         let (badge_text, badge_color) = match rt_snap.ir_status {
@@ -354,30 +461,43 @@ fn draw_ir_panel(
         };
         ui.label(RichText::new(badge_text).strong().color(badge_color));
 
-        if let Some(ref ir) = status.ir_summary {
-            let filename = ir
-                .path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            ui.label(format!(
-                "{} ({:.0} ms @ {} Hz, gain {:+.1} dB)",
-                filename, ir.duration_ms, ir.sample_rate, ir.energy_gain_db
-            ));
-            if ir.sample_rate_mismatch {
-                ui.label(
-                    RichText::new(format!(
-                        "WARNING: IR {} Hz != host {} Hz",
-                        ir.sample_rate, ir.host_sample_rate
-                    ))
-                    .color(Color32::from_rgb(255, 196, 64)),
-                );
-            }
-        }
+        draw_ir_slot(
+            ui,
+            IrSlotView {
+                slot: Slot::A,
+                label: "[IR A]",
+                persisted: &params.ir_path,
+                summary: status.ir_summary.as_ref(),
+                error: status.ir_error.as_deref(),
+            },
+            loader,
+            host_sr,
+        );
+        draw_ir_slot(
+            ui,
+            IrSlotView {
+                slot: Slot::B,
+                label: "[IR B]",
+                persisted: &params.ir_b_path,
+                summary: status.ir_b_summary.as_ref(),
+                error: status.ir_b_error.as_deref(),
+            },
+            loader,
+            host_sr,
+        );
 
-        if let Some(ref err) = status.ir_error {
-            ui.label(RichText::new(err).color(Color32::LIGHT_RED));
-        }
+        ui.label("IR Blend (0% = A, 100% = B)");
+        ui.add(widgets::ParamSlider::for_param(&params.ir_blend, setter));
+
+        ui.horizontal(|ui| {
+            param_toggle(ui, setter, &params.cab_filter_enabled, "Cab Filter");
+            ui.label("HPF:");
+            ui.add(widgets::ParamSlider::for_param(&params.cab_hpf_hz, setter));
+        });
+        ui.horizontal(|ui| {
+            ui.label("LPF:");
+            ui.add(widgets::ParamSlider::for_param(&params.cab_lpf_hz, setter));
+        });
     });
 }
 
@@ -410,8 +530,16 @@ fn apply_sound_kit(
 ) {
     params.model_path.update(kit.nam_path.clone());
     params.ir_path.update(kit.ir_path.clone());
-    loader.request_load_model(Path::new(&kit.nam_path), host_sr);
-    loader.request_load_ir(Path::new(&kit.ir_path), host_sr.round().max(1.0) as u32);
+    loader.request_load_model_slot(Slot::A, Path::new(&kit.nam_path), host_sr);
+    loader.request_load_ir_slot(
+        Slot::A,
+        Path::new(&kit.ir_path),
+        host_sr.round().max(1.0) as u32,
+    );
+
+    setter.begin_set_parameter(&params.active_slot_b);
+    setter.set_parameter(&params.active_slot_b, false);
+    setter.end_set_parameter(&params.active_slot_b);
 
     setter.begin_set_parameter(&params.gate_enabled);
     setter.set_parameter(&params.gate_enabled, kit.gate_enabled);

@@ -312,6 +312,7 @@ unsafe extern "C" fn run(instance: *mut c_void, sample_count: u32) {
         ir_auto_bypass: unsafe { inst.read_ctrl(inst.ctrl_ir_auto_bypass, 1.0) >= 0.5 },
         dc_blocker_enabled: unsafe { inst.read_ctrl(inst.ctrl_dc_blocker_enabled, 1.0) >= 0.5 },
         bypass: unsafe { inst.read_ctrl(inst.ctrl_bypass, 0.0) >= 0.5 },
+        ..DspParams::default()
     };
 
     inst.engine.process_mono_in_place(out_slice, &params);

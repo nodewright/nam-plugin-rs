@@ -25,13 +25,19 @@ tasks:
       - cargo kani --package nam-dsp
 
   bundle:
-    desc: Build release VST3, CLAP, and LV2 plugin bundles
+    desc: Build release VST3, CLAP, and LV2 plugin bundles (portable x86-64)
     cmds:
       - cargo xtask bundle nam_plugin --release
       - cargo build --release --package nam-lv2
 
+  bundle:znver2:
+    desc: Build Zen 2 (AVX2+FMA) locally optimized VST3, CLAP, and LV2 bundles
+    cmds:
+      - CARGO_TARGET_DIR=target/znver2 RUSTFLAGS="-C target-cpu=znver2" cargo xtask bundle nam_plugin --release
+      - CARGO_TARGET_DIR=target/znver2 RUSTFLAGS="-C target-cpu=znver2" cargo build --release --package nam-lv2
+
   install:
-    desc: Install VST3, CLAP, and LV2 bundles into user-space plugin directories
+    desc: Install portable VST3, CLAP, and LV2 bundles into user-space plugin directories
     deps: [bundle]
     cmds:
       - mkdir -p ~/.vst3 ~/.clap ~/.lv2/nam_plugin_rs.lv2
@@ -40,6 +46,42 @@ tasks:
       - cp target/bundled/nam_plugin.clap ~/.clap/nam_plugin.clap
       - cp target/release/libnam_lv2.so ~/.lv2/nam_plugin_rs.lv2/nam_plugin_rs.so
       - cp crates/nam-lv2/ttl/manifest.ttl crates/nam-lv2/ttl/nam_plugin_rs.ttl ~/.lv2/nam_plugin_rs.lv2/
+
+  install:znver2:
+    desc: Install Zen 2 native-tuned VST3, CLAP, and LV2 bundles for Gjallarhorn
+    deps: [bundle:znver2]
+    cmds:
+      - mkdir -p ~/.vst3 ~/.clap ~/.lv2/nam_plugin_rs.lv2
+      - rm -rf ~/.vst3/nam_plugin.vst3 ~/.vst3/nam_plugin_rs.vst3 ~/.vst3/nam-plugin-rs.vst3 ~/.clap/nam_plugin.clap ~/.clap/nam_plugin_rs.clap ~/.clap/nam-plugin-rs.clap
+      - cp -r target/znver2/bundled/nam_plugin.vst3 ~/.vst3/nam_plugin.vst3
+      - cp target/znver2/bundled/nam_plugin.clap ~/.clap/nam_plugin.clap
+      - cp target/znver2/release/libnam_lv2.so ~/.lv2/nam_plugin_rs.lv2/nam_plugin_rs.so
+      - cp crates/nam-lv2/ttl/manifest.ttl crates/nam-lv2/ttl/nam_plugin_rs.ttl ~/.lv2/nam_plugin_rs.lv2/
+
+  bench:
+    desc: Benchmark 64/128-frame DSP throughput (portable vs native znver2 AVX2/FMA)
+    cmds:
+      - taskset -c 12 cargo run --release --package nam-dsp --example bench_3950x
+      - CARGO_TARGET_DIR=target/znver2 RUSTFLAGS="-C target-cpu=znver2" taskset -c 12 cargo run --release --package nam-dsp --example bench_3950x
+
+  package:
+    desc: Package portable distributable VST3 + CLAP + LV2 release archive & SHA256SUMS
+    deps: [bundle]
+    cmds:
+      - |
+        set -euo pipefail
+        stage="dist/nam-plugin-rs-v0.1.0-linux-x86_64"
+        rm -rf "$stage"
+        mkdir -p "$stage/vst3" "$stage/clap" "$stage/lv2/nam_plugin_rs.lv2"
+        cp -r target/bundled/nam_plugin.vst3 "$stage/vst3/"
+        cp target/bundled/nam_plugin.clap "$stage/clap/"
+        cp target/release/libnam_lv2.so "$stage/lv2/nam_plugin_rs.lv2/nam_plugin_rs.so"
+        cp crates/nam-lv2/ttl/manifest.ttl crates/nam-lv2/ttl/nam_plugin_rs.ttl "$stage/lv2/nam_plugin_rs.lv2/"
+        cp README.md LICENSE-MIT LICENSE-APACHE "$stage/"
+        tar -C dist -czf dist/nam-plugin-rs-v0.1.0-linux-x86_64.tar.gz nam-plugin-rs-v0.1.0-linux-x86_64
+        rm -rf "$stage"
+        (cd dist && sha256sum nam-plugin-rs-v0.1.0-linux-x86_64.tar.gz > SHA256SUMS)
+        cat dist/SHA256SUMS
 
   check:
     desc: Run full verification gate (fmt, lint, test, Kani proofs, release bundle)

@@ -4,6 +4,7 @@
 //! prewarming occur exclusively on background worker threads or during
 //! `prepare()`. Audio processing callbacks are lock-free and allocation-free.
 
+pub mod cab_filter;
 pub mod calibration;
 pub mod dc_blocker;
 pub mod engine;
@@ -14,6 +15,11 @@ pub mod loader;
 #[cfg(kani)]
 mod kani_proofs;
 
+pub use cab_filter::{
+    BiquadCoeffs, CabFilter, DEFAULT_CAB_HPF_HZ, DEFAULT_CAB_LPF_HZ, MAX_CAB_HPF_HZ,
+    MAX_CAB_LPF_HZ, MIN_CAB_HPF_HZ, MIN_CAB_LPF_HZ, biquad_is_jury_stable, compute_butterworth_hpf,
+    compute_butterworth_lpf, compute_ir_blend_weights,
+};
 pub use calibration::{
     DEFAULT_LOUDNESS_MAX_BOOST_DB, GearType, MAX_TRIM_DB, MIN_TRIM_DB, ModelSummary,
     SCARLETT_SOLO_3RD_GEN_MAX_DBU, TARGET_LOUDNESS_DB, compute_auto_input_trim_db,
@@ -22,4 +28,4 @@ pub use calibration::{
 };
 pub use engine::{DspParams, EngineSnapshot, IrStatus, NamEngine};
 pub use ir::{CabinetIr, IR_PARTITION_SIZE, MAX_IR_SAMPLES};
-pub use loader::{AssetError, AssetKind, LoaderHandle, LoaderStatus};
+pub use loader::{AssetError, AssetKind, LoaderHandle, LoaderStatus, Slot};

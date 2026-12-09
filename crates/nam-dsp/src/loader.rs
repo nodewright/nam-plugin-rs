@@ -16,6 +16,13 @@ use crate::calibration::{
 };
 use crate::ir::{CabinetIr, IrSummary};
 
+/// Which capture / cabinet IR slot is targeted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Slot {
+    A,
+    B,
+}
+
 /// Which asset kind produced a background load error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AssetKind {
@@ -51,15 +58,21 @@ pub struct LoadedIr {
 
 pub(crate) enum LoadCommand {
     LoadModel {
+        slot: Slot,
         path: PathBuf,
         host_sample_rate: f64,
     },
-    UnloadModel,
+    UnloadModel {
+        slot: Slot,
+    },
     LoadIr {
+        slot: Slot,
         path: PathBuf,
         host_sample_rate: u32,
     },
-    UnloadIr,
+    UnloadIr {
+        slot: Slot,
+    },
     UpdateHostRate {
         host_sample_rate: f64,
     },
@@ -67,10 +80,10 @@ pub(crate) enum LoadCommand {
 }
 
 pub(crate) enum LoadedAsset {
-    Model(Box<LoadedModel>),
-    ClearedModel,
-    Ir(Box<LoadedIr>),
-    ClearedIr,
+    Model(Slot, Box<LoadedModel>),
+    ClearedModel(Slot),
+    Ir(Slot, Box<LoadedIr>),
+    ClearedIr(Slot),
 }
 
 pub(crate) enum RetiredAsset {
@@ -83,8 +96,12 @@ pub(crate) enum RetiredAsset {
 pub struct LoaderStatus {
     pub model_summary: Option<ModelSummary>,
     pub model_error: Option<String>,
+    pub model_b_summary: Option<ModelSummary>,
+    pub model_b_error: Option<String>,
     pub ir_summary: Option<IrSummary>,
     pub ir_error: Option<String>,
+    pub ir_b_summary: Option<IrSummary>,
+    pub ir_b_error: Option<String>,
 }
 
 /// Control-plane handle to the background asset loader thread.
@@ -96,25 +113,48 @@ pub struct LoaderHandle {
 
 impl LoaderHandle {
     pub fn request_load_model(&self, path: impl AsRef<Path>, host_sample_rate: f64) {
+        self.request_load_model_slot(Slot::A, path, host_sample_rate);
+    }
+
+    pub fn request_load_model_slot(
+        &self,
+        slot: Slot,
+        path: impl AsRef<Path>,
+        host_sample_rate: f64,
+    ) {
         let _ = self.cmd_tx.send(LoadCommand::LoadModel {
+            slot,
             path: path.as_ref().to_path_buf(),
             host_sample_rate,
         });
     }
 
     pub fn request_unload_model(&self) {
-        let _ = self.cmd_tx.send(LoadCommand::UnloadModel);
+        self.request_unload_model_slot(Slot::A);
+    }
+
+    pub fn request_unload_model_slot(&self, slot: Slot) {
+        let _ = self.cmd_tx.send(LoadCommand::UnloadModel { slot });
     }
 
     pub fn request_load_ir(&self, path: impl AsRef<Path>, host_sample_rate: u32) {
+        self.request_load_ir_slot(Slot::A, path, host_sample_rate);
+    }
+
+    pub fn request_load_ir_slot(&self, slot: Slot, path: impl AsRef<Path>, host_sample_rate: u32) {
         let _ = self.cmd_tx.send(LoadCommand::LoadIr {
+            slot,
             path: path.as_ref().to_path_buf(),
             host_sample_rate,
         });
     }
 
     pub fn request_unload_ir(&self) {
-        let _ = self.cmd_tx.send(LoadCommand::UnloadIr);
+        self.request_unload_ir_slot(Slot::A);
+    }
+
+    pub fn request_unload_ir_slot(&self, slot: Slot) {
+        let _ = self.cmd_tx.send(LoadCommand::UnloadIr { slot });
     }
 
     pub fn update_host_sample_rate(&self, host_sample_rate: f64) {
@@ -172,41 +212,65 @@ pub(crate) fn spawn_loader_pair(
                         host_sample_rate: sr,
                     }) => {
                         if let Ok(mut guard) = worker_status.lock() {
-                            if let Some(ref mut ms) = guard.model_summary {
+                            let LoaderStatus {
+                                model_summary,
+                                model_b_summary,
+                                ir_summary,
+                                ir_b_summary,
+                                ..
+                            } = &mut *guard;
+                            for ms in [model_summary, model_b_summary].into_iter().flatten() {
                                 ms.host_sample_rate = sr;
                                 ms.sample_rate_mismatch =
                                     is_sample_rate_mismatch(ms.expected_sample_rate, sr);
                             }
-                            if let Some(ref mut irs) = guard.ir_summary {
-                                let host_u32 = sr.round().max(1.0) as u32;
+                            let host_u32 = sr.round().max(1.0) as u32;
+                            for irs in [ir_summary, ir_b_summary].into_iter().flatten() {
                                 irs.host_sample_rate = host_u32;
                                 irs.sample_rate_mismatch = irs.sample_rate != host_u32;
                             }
                         }
                     }
-                    Ok(LoadCommand::UnloadModel) => {
+                    Ok(LoadCommand::UnloadModel { slot }) => {
                         let _ = push_with_reclaim(
                             &mut asset_tx,
                             &mut retired_rx,
-                            LoadedAsset::ClearedModel,
+                            LoadedAsset::ClearedModel(slot),
                         );
                         if let Ok(mut guard) = worker_status.lock() {
-                            guard.model_summary = None;
-                            guard.model_error = None;
+                            match slot {
+                                Slot::A => {
+                                    guard.model_summary = None;
+                                    guard.model_error = None;
+                                }
+                                Slot::B => {
+                                    guard.model_b_summary = None;
+                                    guard.model_b_error = None;
+                                }
+                            }
                         }
                     }
-                    Ok(LoadCommand::UnloadIr) => {
+                    Ok(LoadCommand::UnloadIr { slot }) => {
                         let _ = push_with_reclaim(
                             &mut asset_tx,
                             &mut retired_rx,
-                            LoadedAsset::ClearedIr,
+                            LoadedAsset::ClearedIr(slot),
                         );
                         if let Ok(mut guard) = worker_status.lock() {
-                            guard.ir_summary = None;
-                            guard.ir_error = None;
+                            match slot {
+                                Slot::A => {
+                                    guard.ir_summary = None;
+                                    guard.ir_error = None;
+                                }
+                                Slot::B => {
+                                    guard.ir_b_summary = None;
+                                    guard.ir_b_error = None;
+                                }
+                            }
                         }
                     }
                     Ok(LoadCommand::LoadModel {
+                        slot,
                         path,
                         host_sample_rate: sr,
                     }) => match load_model_sync(&path, sr) {
@@ -215,20 +279,32 @@ pub(crate) fn spawn_loader_pair(
                             let _ = push_with_reclaim(
                                 &mut asset_tx,
                                 &mut retired_rx,
-                                LoadedAsset::Model(loaded),
+                                LoadedAsset::Model(slot, loaded),
                             );
                             if let Ok(mut guard) = worker_status.lock() {
-                                guard.model_summary = Some(summary);
-                                guard.model_error = None;
+                                match slot {
+                                    Slot::A => {
+                                        guard.model_summary = Some(summary);
+                                        guard.model_error = None;
+                                    }
+                                    Slot::B => {
+                                        guard.model_b_summary = Some(summary);
+                                        guard.model_b_error = None;
+                                    }
+                                }
                             }
                         }
                         Err(err) => {
                             if let Ok(mut guard) = worker_status.lock() {
-                                guard.model_error = Some(err.to_string());
+                                match slot {
+                                    Slot::A => guard.model_error = Some(err.to_string()),
+                                    Slot::B => guard.model_b_error = Some(err.to_string()),
+                                }
                             }
                         }
                     },
                     Ok(LoadCommand::LoadIr {
+                        slot,
                         path,
                         host_sample_rate: sr,
                     }) => match CabinetIr::from_wav_file(&path, sr) {
@@ -237,16 +313,27 @@ pub(crate) fn spawn_loader_pair(
                             let _ = push_with_reclaim(
                                 &mut asset_tx,
                                 &mut retired_rx,
-                                LoadedAsset::Ir(Box::new(LoadedIr { ir })),
+                                LoadedAsset::Ir(slot, Box::new(LoadedIr { ir })),
                             );
                             if let Ok(mut guard) = worker_status.lock() {
-                                guard.ir_summary = Some(summary);
-                                guard.ir_error = None;
+                                match slot {
+                                    Slot::A => {
+                                        guard.ir_summary = Some(summary);
+                                        guard.ir_error = None;
+                                    }
+                                    Slot::B => {
+                                        guard.ir_b_summary = Some(summary);
+                                        guard.ir_b_error = None;
+                                    }
+                                }
                             }
                         }
                         Err(err) => {
                             if let Ok(mut guard) = worker_status.lock() {
-                                guard.ir_error = Some(err.to_string());
+                                match slot {
+                                    Slot::A => guard.ir_error = Some(err.to_string()),
+                                    Slot::B => guard.ir_b_error = Some(err.to_string()),
+                                }
                             }
                         }
                     },

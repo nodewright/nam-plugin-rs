@@ -1,21 +1,178 @@
-//! Pure-Rust Neural Amp Modeler VST3 + CLAP plugin with lock-free asset loading and egui studio UI.
+//! Pure-Rust Neural Amp Modeler VST3 + CLAP plugin with lock-free dual-slot loading,
+//! MIDI PC/CC footswitch control, dual-IR blend, cab filters, and `egui` studio UI.
 
 #![allow(semicolon_in_expressions_from_non_local_macros)]
 
 mod editor;
+mod presets;
 
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI8, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nam_dsp::engine::EngineTelemetry;
+use nam_dsp::loader::Slot;
 use nam_dsp::{
-    DEFAULT_LOUDNESS_MAX_BOOST_DB, DspParams, LoaderHandle, NamEngine,
+    DEFAULT_CAB_HPF_HZ, DEFAULT_CAB_LPF_HZ, DEFAULT_LOUDNESS_MAX_BOOST_DB, DspParams, LoaderHandle,
+    MAX_CAB_HPF_HZ, MAX_CAB_LPF_HZ, MIN_CAB_HPF_HZ, MIN_CAB_LPF_HZ, NamEngine,
     SCARLETT_SOLO_3RD_GEN_MAX_DBU,
 };
 use nih_plug::params::persist::PersistentField;
 use nih_plug::prelude::*;
 use nih_plug_egui::EguiState;
+
+use crate::presets::load_sound_kits;
+
+const OVERRIDE_NONE: i8 = -1;
+
+/// Lock-free atomic MIDI override bank + pending Sound Kit recall index.
+#[derive(Debug)]
+pub struct MidiControlState {
+    pending_kit_index: AtomicI32,
+    slot_b: AtomicI8,
+    gate_enabled: AtomicI8,
+    ir_enabled: AtomicI8,
+    cab_filter_enabled: AtomicI8,
+    bypass: AtomicI8,
+    quality_scale_bits: AtomicU32,
+    ir_blend_bits: AtomicU32,
+}
+
+impl Default for MidiControlState {
+    fn default() -> Self {
+        Self {
+            pending_kit_index: AtomicI32::new(-1),
+            slot_b: AtomicI8::new(OVERRIDE_NONE),
+            gate_enabled: AtomicI8::new(OVERRIDE_NONE),
+            ir_enabled: AtomicI8::new(OVERRIDE_NONE),
+            cab_filter_enabled: AtomicI8::new(OVERRIDE_NONE),
+            bypass: AtomicI8::new(OVERRIDE_NONE),
+            quality_scale_bits: AtomicU32::new(u32::MAX),
+            ir_blend_bits: AtomicU32::new(u32::MAX),
+        }
+    }
+}
+
+impl MidiControlState {
+    #[inline]
+    fn set_bool(slot: &AtomicI8, val: bool) {
+        slot.store(i8::from(val), Ordering::Release);
+    }
+
+    #[inline]
+    fn clear_bool(slot: &AtomicI8) {
+        slot.store(OVERRIDE_NONE, Ordering::Release);
+    }
+
+    #[inline]
+    fn resolve_bool(slot: &AtomicI8, host_val: bool, host_changed: bool) -> bool {
+        if host_changed {
+            Self::clear_bool(slot);
+            return host_val;
+        }
+        match slot.load(Ordering::Acquire) {
+            0 => false,
+            1 => true,
+            _ => host_val,
+        }
+    }
+
+    #[inline]
+    fn set_f32(slot: &AtomicU32, val: f32) {
+        slot.store(val.clamp(0.0, 1.0).to_bits(), Ordering::Release);
+    }
+
+    #[inline]
+    fn clear_f32(slot: &AtomicU32) {
+        slot.store(u32::MAX, Ordering::Release);
+    }
+
+    #[inline]
+    fn resolve_f32(slot: &AtomicU32, host_val: f32, host_changed: bool) -> f32 {
+        if host_changed {
+            Self::clear_f32(slot);
+            return host_val;
+        }
+        let bits = slot.load(Ordering::Acquire);
+        if bits == u32::MAX {
+            host_val
+        } else {
+            f32::from_bits(bits).clamp(0.0, 1.0)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct HostParamSnapshot {
+    slot_b: bool,
+    gate_enabled: bool,
+    ir_enabled: bool,
+    cab_filter_enabled: bool,
+    bypass: bool,
+    quality_scale: f32,
+    ir_blend: f32,
+}
+
+impl HostParamSnapshot {
+    fn from_params(params: &NamPluginParams) -> Self {
+        Self {
+            slot_b: params.active_slot_b.value(),
+            gate_enabled: params.gate_enabled.value(),
+            ir_enabled: params.ir_enabled.value(),
+            cab_filter_enabled: params.cab_filter_enabled.value(),
+            bypass: params.bypass.value(),
+            quality_scale: params.quality_scale.value(),
+            ir_blend: params.ir_blend.value(),
+        }
+    }
+}
+
+/// Applies one incoming MIDI event into `MidiControlState` strictly lock-free.
+/// Returns `true` if a background Sound Kit load should be scheduled.
+#[inline]
+pub fn apply_midi_event<S>(event: NoteEvent<S>, midi: &MidiControlState) -> bool {
+    match event {
+        NoteEvent::MidiProgramChange { program, .. } => {
+            midi.pending_kit_index
+                .store(i32::from(program), Ordering::Release);
+            true
+        }
+        NoteEvent::MidiCC { cc: 20, value, .. } => {
+            MidiControlState::set_bool(&midi.slot_b, value >= 0.5);
+            false
+        }
+        NoteEvent::MidiCC { cc: 21, value, .. } => {
+            MidiControlState::set_bool(&midi.gate_enabled, value >= 0.5);
+            false
+        }
+        NoteEvent::MidiCC { cc: 22, value, .. } => {
+            MidiControlState::set_bool(&midi.ir_enabled, value >= 0.5);
+            false
+        }
+        NoteEvent::MidiCC { cc: 23, value, .. } => {
+            MidiControlState::set_bool(&midi.cab_filter_enabled, value >= 0.5);
+            false
+        }
+        NoteEvent::MidiCC { cc: 24, value, .. } => {
+            MidiControlState::set_f32(&midi.quality_scale_bits, value);
+            false
+        }
+        NoteEvent::MidiCC { cc: 25, value, .. } => {
+            MidiControlState::set_f32(&midi.ir_blend_bits, value);
+            false
+        }
+        NoteEvent::MidiCC { cc: 26, value, .. } => {
+            MidiControlState::set_bool(&midi.bypass, value >= 0.5);
+            false
+        }
+        NoteEvent::MidiCC { cc: 27, value, .. } => {
+            let idx = (value.clamp(0.0, 1.0) * 127.0).round() as i32;
+            midi.pending_kit_index.store(idx, Ordering::Release);
+            true
+        }
+        _ => false,
+    }
+}
 
 /// Persisted file path with a lock-free monotonic revision counter so the audio
 /// thread can schedule background reloads without acquiring any mutex.
@@ -91,9 +248,15 @@ pub struct NamPluginParams {
     pub model_path: PersistedPath,
     #[persist = "ir-path"]
     pub ir_path: PersistedPath,
+    #[persist = "model-b-path"]
+    pub model_b_path: PersistedPath,
+    #[persist = "ir-b-path"]
+    pub ir_b_path: PersistedPath,
 
     #[id = "bypass"]
     pub bypass: BoolParam,
+    #[id = "slot_b"]
+    pub active_slot_b: BoolParam,
     #[id = "in_trim"]
     pub input_trim_db: FloatParam,
     #[id = "out_trim"]
@@ -116,6 +279,14 @@ pub struct NamPluginParams {
     pub ir_enabled: BoolParam,
     #[id = "ir_auto"]
     pub ir_auto_bypass: BoolParam,
+    #[id = "ir_blend"]
+    pub ir_blend: FloatParam,
+    #[id = "cab_flt"]
+    pub cab_filter_enabled: BoolParam,
+    #[id = "cab_hpf"]
+    pub cab_hpf_hz: FloatParam,
+    #[id = "cab_lpf"]
+    pub cab_lpf_hz: FloatParam,
     #[id = "dc_block"]
     pub dc_blocker_enabled: BoolParam,
 }
@@ -123,10 +294,13 @@ pub struct NamPluginParams {
 impl Default for NamPluginParams {
     fn default() -> Self {
         Self {
-            editor_state: EguiState::from_size(780, 520),
+            editor_state: EguiState::from_size(860, 600),
             model_path: PersistedPath::new(),
             ir_path: PersistedPath::new(),
+            model_b_path: PersistedPath::new(),
+            ir_b_path: PersistedPath::new(),
             bypass: BoolParam::new("Bypass", false).make_bypass(),
+            active_slot_b: BoolParam::new("Active Slot B", false),
             input_trim_db: FloatParam::new(
                 "Input Trim",
                 0.0,
@@ -194,6 +368,36 @@ impl Default for NamPluginParams {
             .with_value_to_string(formatters::v2s_f32_rounded(1)),
             ir_enabled: BoolParam::new("Cab IR Enabled", true),
             ir_auto_bypass: BoolParam::new("Auto Bypass Cab IR", true),
+            ir_blend: FloatParam::new(
+                "IR A/B Blend",
+                0.0,
+                FloatRange::Linear { min: 0.0, max: 1.0 },
+            )
+            .with_step_size(0.01)
+            .with_value_to_string(formatters::v2s_f32_percentage(0)),
+            cab_filter_enabled: BoolParam::new("Cab Filter", false),
+            cab_hpf_hz: FloatParam::new(
+                "Cab HPF",
+                DEFAULT_CAB_HPF_HZ,
+                FloatRange::Linear {
+                    min: MIN_CAB_HPF_HZ,
+                    max: MAX_CAB_HPF_HZ,
+                },
+            )
+            .with_unit(" Hz")
+            .with_step_size(1.0)
+            .with_value_to_string(formatters::v2s_f32_rounded(0)),
+            cab_lpf_hz: FloatParam::new(
+                "Cab LPF",
+                DEFAULT_CAB_LPF_HZ,
+                FloatRange::Linear {
+                    min: MIN_CAB_LPF_HZ,
+                    max: MAX_CAB_LPF_HZ,
+                },
+            )
+            .with_unit(" Hz")
+            .with_step_size(50.0)
+            .with_value_to_string(formatters::v2s_f32_rounded(0)),
             dc_blocker_enabled: BoolParam::new("DC Blocker", true),
         }
     }
@@ -201,6 +405,7 @@ impl Default for NamPluginParams {
 
 pub enum BackgroundTask {
     SyncAssets,
+    LoadMidiKit,
 }
 
 pub struct NamPlugin {
@@ -208,28 +413,64 @@ pub struct NamPlugin {
     engine: NamEngine,
     loader: Arc<LoaderHandle>,
     telemetry: Arc<EngineTelemetry>,
+    midi_state: Arc<MidiControlState>,
     sample_rate_bits: Arc<AtomicU64>,
     seen_model_rev: u64,
     seen_ir_rev: u64,
+    seen_model_b_rev: u64,
+    seen_ir_b_rev: u64,
+    last_host_params: HostParamSnapshot,
 }
 
 impl Default for NamPlugin {
     fn default() -> Self {
         let (engine, loader) = NamEngine::new(48_000.0, 2048);
         let telemetry = engine.telemetry();
+        let params = Arc::new(NamPluginParams::default());
+        let last_host_params = HostParamSnapshot::from_params(&params);
         Self {
-            params: Arc::new(NamPluginParams::default()),
+            params,
             engine,
             loader: Arc::new(loader),
             telemetry,
+            midi_state: Arc::new(MidiControlState::default()),
             sample_rate_bits: Arc::new(AtomicU64::new(48_000.0_f64.to_bits())),
             seen_model_rev: 0,
             seen_ir_rev: 0,
+            seen_model_b_rev: 0,
+            seen_ir_b_rev: 0,
+            last_host_params,
         }
     }
 }
 
 impl NamPlugin {
+    fn sync_model_slot(
+        slot: Slot,
+        want: &str,
+        current: Option<&str>,
+        loader: &LoaderHandle,
+        sr: f64,
+    ) {
+        if want != current.unwrap_or_default() {
+            if want.is_empty() {
+                loader.request_unload_model_slot(slot);
+            } else {
+                loader.request_load_model_slot(slot, Path::new(want), sr);
+            }
+        }
+    }
+
+    fn sync_ir_slot(slot: Slot, want: &str, current: Option<&str>, loader: &LoaderHandle, sr: f64) {
+        if want != current.unwrap_or_default() {
+            if want.is_empty() {
+                loader.request_unload_ir_slot(slot);
+            } else {
+                loader.request_load_ir_slot(slot, Path::new(want), sr.round().max(1.0) as u32);
+            }
+        }
+    }
+
     fn sync_persisted_assets(
         params: &NamPluginParams,
         loader: &LoaderHandle,
@@ -238,35 +479,81 @@ impl NamPlugin {
         let host_sr = f64::from_bits(sample_rate_bits.load(Ordering::Relaxed)).max(1.0);
         let snapshot = loader.status_snapshot();
 
-        let want_model = params.model_path.get();
-        let current_model = snapshot
+        let cur_model_a = snapshot
             .model_summary
             .as_ref()
-            .map(|s| s.path.to_string_lossy().into_owned())
-            .unwrap_or_default();
+            .map(|s| s.path.to_string_lossy().into_owned());
+        Self::sync_model_slot(
+            Slot::A,
+            &params.model_path.get(),
+            cur_model_a.as_deref(),
+            loader,
+            host_sr,
+        );
 
-        if want_model != current_model {
-            if want_model.is_empty() {
-                loader.request_unload_model();
-            } else {
-                loader.request_load_model(Path::new(&want_model), host_sr);
-            }
-        }
+        let cur_model_b = snapshot
+            .model_b_summary
+            .as_ref()
+            .map(|s| s.path.to_string_lossy().into_owned());
+        Self::sync_model_slot(
+            Slot::B,
+            &params.model_b_path.get(),
+            cur_model_b.as_deref(),
+            loader,
+            host_sr,
+        );
 
-        let want_ir = params.ir_path.get();
-        let current_ir = snapshot
+        let cur_ir_a = snapshot
             .ir_summary
             .as_ref()
-            .map(|s| s.path.to_string_lossy().into_owned())
-            .unwrap_or_default();
+            .map(|s| s.path.to_string_lossy().into_owned());
+        Self::sync_ir_slot(
+            Slot::A,
+            &params.ir_path.get(),
+            cur_ir_a.as_deref(),
+            loader,
+            host_sr,
+        );
 
-        if want_ir != current_ir {
-            if want_ir.is_empty() {
-                loader.request_unload_ir();
-            } else {
-                loader.request_load_ir(Path::new(&want_ir), host_sr.round().max(1.0) as u32);
-            }
+        let cur_ir_b = snapshot
+            .ir_b_summary
+            .as_ref()
+            .map(|s| s.path.to_string_lossy().into_owned());
+        Self::sync_ir_slot(
+            Slot::B,
+            &params.ir_b_path.get(),
+            cur_ir_b.as_deref(),
+            loader,
+            host_sr,
+        );
+    }
+
+    fn load_midi_kit(
+        params: &NamPluginParams,
+        loader: &LoaderHandle,
+        midi: &MidiControlState,
+        sample_rate_bits: &AtomicU64,
+    ) {
+        let idx = midi.pending_kit_index.swap(-1, Ordering::AcqRel);
+        if idx < 0 {
+            return;
         }
+        let kits = load_sound_kits();
+        let Some(kit) = kits.get(idx as usize) else {
+            return;
+        };
+        let host_sr = f64::from_bits(sample_rate_bits.load(Ordering::Relaxed)).max(1.0);
+        params.model_path.update(kit.nam_path.clone());
+        params.ir_path.update(kit.ir_path.clone());
+        loader.request_load_model_slot(Slot::A, Path::new(&kit.nam_path), host_sr);
+        loader.request_load_ir_slot(
+            Slot::A,
+            Path::new(&kit.ir_path),
+            host_sr.round().max(1.0) as u32,
+        );
+        MidiControlState::set_bool(&midi.slot_b, false);
+        MidiControlState::set_bool(&midi.gate_enabled, kit.gate_enabled);
+        MidiControlState::set_bool(&midi.ir_enabled, true);
     }
 }
 
@@ -290,6 +577,7 @@ impl Plugin for NamPlugin {
         },
     ];
 
+    const MIDI_INPUT: MidiConfig = MidiConfig::MidiCCs;
     const SAMPLE_ACCURATE_AUTOMATION: bool = false;
 
     type SysExMessage = ();
@@ -302,9 +590,11 @@ impl Plugin for NamPlugin {
     fn task_executor(&mut self) -> TaskExecutor<Self> {
         let params = self.params.clone();
         let loader = self.loader.clone();
+        let midi = self.midi_state.clone();
         let sr_bits = self.sample_rate_bits.clone();
         Box::new(move |task| match task {
             BackgroundTask::SyncAssets => Self::sync_persisted_assets(&params, &loader, &sr_bits),
+            BackgroundTask::LoadMidiKit => Self::load_midi_kit(&params, &loader, &midi, &sr_bits),
         })
     }
 
@@ -330,6 +620,9 @@ impl Plugin for NamPlugin {
         self.loader.update_host_sample_rate(sr);
         self.seen_model_rev = self.params.model_path.revision();
         self.seen_ir_rev = self.params.ir_path.revision();
+        self.seen_model_b_rev = self.params.model_b_path.revision();
+        self.seen_ir_b_rev = self.params.ir_b_path.revision();
+        self.last_host_params = HostParamSnapshot::from_params(&self.params);
         Self::sync_persisted_assets(&self.params, &self.loader, &self.sample_rate_bits);
         true
     }
@@ -346,25 +639,80 @@ impl Plugin for NamPlugin {
     ) -> ProcessStatus {
         let m_rev = self.params.model_path.revision();
         let ir_rev = self.params.ir_path.revision();
-        if m_rev != self.seen_model_rev || ir_rev != self.seen_ir_rev {
+        let mb_rev = self.params.model_b_path.revision();
+        let irb_rev = self.params.ir_b_path.revision();
+        if m_rev != self.seen_model_rev
+            || ir_rev != self.seen_ir_rev
+            || mb_rev != self.seen_model_b_rev
+            || irb_rev != self.seen_ir_b_rev
+        {
             self.seen_model_rev = m_rev;
             self.seen_ir_rev = ir_rev;
+            self.seen_model_b_rev = mb_rev;
+            self.seen_ir_b_rev = irb_rev;
             context.execute_background(BackgroundTask::SyncAssets);
         }
 
+        let mut want_midi_kit = false;
+        while let Some(ev) = context.next_event() {
+            if apply_midi_event(ev, &self.midi_state) {
+                want_midi_kit = true;
+            }
+        }
+        if want_midi_kit {
+            context.execute_background(BackgroundTask::LoadMidiKit);
+        }
+
+        let cur = HostParamSnapshot::from_params(&self.params);
+        let prev = self.last_host_params;
+        self.last_host_params = cur;
+
         let dsp_params = DspParams {
-            bypass: self.params.bypass.value(),
+            bypass: MidiControlState::resolve_bool(
+                &self.midi_state.bypass,
+                cur.bypass,
+                cur.bypass != prev.bypass,
+            ),
+            active_slot_b: MidiControlState::resolve_bool(
+                &self.midi_state.slot_b,
+                cur.slot_b,
+                cur.slot_b != prev.slot_b,
+            ),
             input_trim_db: self.params.input_trim_db.value(),
             output_trim_db: self.params.output_trim_db.value(),
             auto_calibrate_input: self.params.auto_calibrate_input.value(),
             interface_headroom_dbu: self.params.interface_headroom_dbu.value(),
             normalize_loudness: self.params.normalize_loudness.value(),
             loudness_max_boost_db: self.params.loudness_max_boost_db.value(),
-            quality_scale: self.params.quality_scale.value(),
-            gate_enabled: self.params.gate_enabled.value(),
+            quality_scale: MidiControlState::resolve_f32(
+                &self.midi_state.quality_scale_bits,
+                cur.quality_scale,
+                (cur.quality_scale - prev.quality_scale).abs() > 1.0e-6,
+            ),
+            gate_enabled: MidiControlState::resolve_bool(
+                &self.midi_state.gate_enabled,
+                cur.gate_enabled,
+                cur.gate_enabled != prev.gate_enabled,
+            ),
             gate_threshold_db: self.params.gate_threshold_db.value(),
-            ir_enabled: self.params.ir_enabled.value(),
+            ir_enabled: MidiControlState::resolve_bool(
+                &self.midi_state.ir_enabled,
+                cur.ir_enabled,
+                cur.ir_enabled != prev.ir_enabled,
+            ),
             ir_auto_bypass: self.params.ir_auto_bypass.value(),
+            ir_blend: MidiControlState::resolve_f32(
+                &self.midi_state.ir_blend_bits,
+                cur.ir_blend,
+                (cur.ir_blend - prev.ir_blend).abs() > 1.0e-6,
+            ),
+            cab_filter_enabled: MidiControlState::resolve_bool(
+                &self.midi_state.cab_filter_enabled,
+                cur.cab_filter_enabled,
+                cur.cab_filter_enabled != prev.cab_filter_enabled,
+            ),
+            cab_hpf_hz: self.params.cab_hpf_hz.value(),
+            cab_lpf_hz: self.params.cab_lpf_hz.value(),
             dc_blocker_enabled: self.params.dc_blocker_enabled.value(),
         };
 
@@ -404,3 +752,64 @@ impl Vst3Plugin for NamPlugin {
 
 nih_export_clap!(NamPlugin);
 nih_export_vst3!(NamPlugin);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn midi_pc_and_cc_update_lock_free_overrides_and_host_changes_take_precedence() {
+        let state = MidiControlState::default();
+
+        assert!(apply_midi_event(
+            NoteEvent::MidiProgramChange::<()> {
+                timing: 0,
+                channel: 0,
+                program: 3,
+            },
+            &state
+        ));
+        assert_eq!(state.pending_kit_index.swap(-1, Ordering::AcqRel), 3);
+
+        assert!(apply_midi_event(
+            NoteEvent::MidiCC::<()> {
+                timing: 0,
+                channel: 0,
+                cc: 27,
+                value: 2.0 / 127.0,
+            },
+            &state
+        ));
+        assert_eq!(state.pending_kit_index.swap(-1, Ordering::AcqRel), 2);
+
+        assert!(!apply_midi_event(
+            NoteEvent::MidiCC::<()> {
+                timing: 0,
+                channel: 0,
+                cc: 20,
+                value: 1.0,
+            },
+            &state
+        ));
+        assert!(MidiControlState::resolve_bool(&state.slot_b, false, false));
+        // Host UI/DAW toggle clears the MIDI override immediately.
+        assert!(!MidiControlState::resolve_bool(&state.slot_b, false, true));
+        assert!(!MidiControlState::resolve_bool(&state.slot_b, false, false));
+
+        assert!(!apply_midi_event(
+            NoteEvent::MidiCC::<()> {
+                timing: 0,
+                channel: 0,
+                cc: 25,
+                value: 0.75,
+            },
+            &state
+        ));
+        assert!(
+            (MidiControlState::resolve_f32(&state.ir_blend_bits, 0.0, false) - 0.75).abs() < 1e-6
+        );
+        assert!(
+            (MidiControlState::resolve_f32(&state.ir_blend_bits, 0.2, true) - 0.2).abs() < 1e-6
+        );
+    }
+}

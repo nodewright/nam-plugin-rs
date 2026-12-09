@@ -1,5 +1,9 @@
 //! Formal Kani verification proofs for `nam-dsp` safety-critical invariants.
 
+use crate::cab_filter::{
+    BiquadCoeffs, biquad_is_jury_stable, butterworth_unnormalized_den, compute_ir_blend_weights,
+    normalized_hpf_omega, normalized_lpf_omega, sanitize_biquad_coeffs,
+};
 use crate::calibration::{
     GearType, MAX_TRIM_DB, MIN_TRIM_DB, compute_auto_input_trim_db, compute_auto_loudness_trim_db,
     dc_blocker_pole, resolve_effective_includes_cab, should_auto_bypass_ir,
@@ -75,4 +79,66 @@ fn proof_partition_ring_index_in_bounds() {
     if j == 0 {
         assert!(slot == head);
     }
+}
+
+/// Proves normalized cabinet HPF/LPF angular frequencies stay finite and bounded
+/// inside `(0, 0.9 * pi]` across all arbitrary `f32` inputs (including NaN and inf).
+#[kani::proof]
+fn proof_cab_omega_within_strict_nyquist_band() {
+    let hpf_hz: f32 = kani::any();
+    let lpf_hz: f32 = kani::any();
+    let sample_rate: f32 = kani::any();
+
+    let w_hp = normalized_hpf_omega(hpf_hz, sample_rate);
+    assert!(w_hp.is_finite());
+    assert!((3.0e-4..=0.25).contains(&w_hp));
+
+    let w_lp = normalized_lpf_omega(lpf_hz, sample_rate);
+    assert!(w_lp.is_finite());
+    assert!((0.03..=2.85).contains(&w_lp));
+}
+
+/// Proves unnormalized 2nd-order Butterworth denominator coefficients preserve strict
+/// Jury stability margins over `cos_w in [-0.96, 0.99999996]`, `sin_w in [3e-4, 1.0]`.
+/// Combined with the `trig_bounds_and_jury_stability_across_sample_rate_grid` test and Z3
+/// `QF_NRA` `f64` rounding proof (checking `1.0 / a0` under `|delta| <= 1e-15`), all
+/// production filter coefficients remain strictly Jury-stable.
+#[kani::proof]
+fn proof_cab_unnormalized_butterworth_strict_jury_margin() {
+    let cos_w: f64 = kani::any();
+    let sin_w: f64 = kani::any();
+    kani::assume(cos_w.is_finite() && (-0.96..=0.99999996).contains(&cos_w));
+    kani::assume(sin_w.is_finite() && (3.0e-4..=1.0).contains(&sin_w));
+
+    let (a0, a1_raw, a2_raw) = butterworth_unnormalized_den(cos_w, sin_w);
+    assert!(a0.is_finite() && (1.0002..=1.71).contains(&a0));
+    assert!(a1_raw.is_finite() && a2_raw.is_finite());
+    assert!(a0 - a2_raw.abs() >= 4.0e-4);
+    assert!(a0 + a1_raw + a2_raw >= 7.0e-8);
+    assert!(a0 - a1_raw + a2_raw >= 0.07);
+}
+
+/// Proves `sanitize_biquad_coeffs` never emits an unstable or non-finite biquad across
+/// arbitrary symbolic `f64` coefficients.
+#[kani::proof]
+fn proof_cab_biquad_guard_never_emits_unstable_coeffs() {
+    let c = BiquadCoeffs {
+        b0: kani::any(),
+        b1: kani::any(),
+        b2: kani::any(),
+        a1: kani::any(),
+        a2: kani::any(),
+    };
+    assert!(biquad_is_jury_stable(sanitize_biquad_coeffs(c)));
+}
+
+#[kani::proof]
+fn proof_ir_blend_weight_clamped_and_convex() {
+    let blend: f32 = kani::any();
+    let (w_a, w_b) = compute_ir_blend_weights(blend);
+    assert!(w_a.is_finite() && w_b.is_finite());
+    assert!(w_a >= 0.0 && w_a <= 1.0);
+    assert!(w_b >= 0.0 && w_b <= 1.0);
+    let sum = w_a + w_b;
+    assert!((sum - 1.0).abs() <= 1.0e-6);
 }
