@@ -4,7 +4,12 @@
 #![allow(semicolon_in_expressions_from_non_local_macros)]
 
 mod editor;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub mod glibc_compat;
 mod presets;
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub use glibc_compat::{__wrap_acosf, __wrap_atan2f, __wrap_log10f};
 
 use std::path::Path;
 use std::sync::atomic::{AtomicI8, AtomicI32, AtomicU32, AtomicU64, Ordering};
@@ -289,6 +294,8 @@ pub struct NamPluginParams {
     pub cab_lpf_hz: FloatParam,
     #[id = "dc_block"]
     pub dc_blocker_enabled: BoolParam,
+    #[id = "safety_lim"]
+    pub output_limiter_enabled: BoolParam,
 }
 
 impl Default for NamPluginParams {
@@ -399,6 +406,7 @@ impl Default for NamPluginParams {
             .with_step_size(50.0)
             .with_value_to_string(formatters::v2s_f32_rounded(0)),
             dc_blocker_enabled: BoolParam::new("DC Blocker", true),
+            output_limiter_enabled: BoolParam::new("Safety Limiter (-1 dB)", true),
         }
     }
 }
@@ -544,13 +552,18 @@ impl NamPlugin {
         };
         let host_sr = f64::from_bits(sample_rate_bits.load(Ordering::Relaxed)).max(1.0);
         params.model_path.update(kit.nam_path.clone());
-        params.ir_path.update(kit.ir_path.clone());
         loader.request_load_model_slot(Slot::A, Path::new(&kit.nam_path), host_sr);
-        loader.request_load_ir_slot(
-            Slot::A,
-            Path::new(&kit.ir_path),
-            host_sr.round().max(1.0) as u32,
-        );
+        if kit.ir_path.trim().is_empty() {
+            params.ir_path.update(String::new());
+            loader.request_unload_ir_slot(Slot::A);
+        } else {
+            params.ir_path.update(kit.ir_path.clone());
+            loader.request_load_ir_slot(
+                Slot::A,
+                Path::new(&kit.ir_path),
+                host_sr.round().max(1.0) as u32,
+            );
+        }
         MidiControlState::set_bool(&midi.slot_b, false);
         MidiControlState::set_bool(&midi.gate_enabled, kit.gate_enabled);
         MidiControlState::set_bool(&midi.ir_enabled, true);
@@ -714,6 +727,7 @@ impl Plugin for NamPlugin {
             cab_hpf_hz: self.params.cab_hpf_hz.value(),
             cab_lpf_hz: self.params.cab_lpf_hz.value(),
             dc_blocker_enabled: self.params.dc_blocker_enabled.value(),
+            output_limiter_enabled: self.params.output_limiter_enabled.value(),
         };
 
         let channels = buffer.as_slice();

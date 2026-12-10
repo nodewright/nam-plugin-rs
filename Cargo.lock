@@ -1134,6 +1134,7 @@ dependencies = [
 name = "nam_plugin"
 version = "0.1.0"
 dependencies = [
+ "libm",
  "nam-dsp",
  "nih_plug",
  "nih_plug_egui",

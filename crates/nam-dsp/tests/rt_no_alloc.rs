@@ -67,6 +67,7 @@ fn audio_process_is_strictly_allocation_and_deallocation_free() {
         cab_hpf_hz: 90.0,
         cab_lpf_hz: 9_500.0,
         dc_blocker_enabled: true,
+        output_limiter_enabled: true,
         ..DspParams::default()
     };
 

@@ -1,6 +1,6 @@
 //! `nih_plug_egui` studio editor for `nam-plugin-rs`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -222,6 +222,12 @@ pub fn create_editor(
                             &params.normalize_loudness,
                             "Normalize -18 dB",
                         );
+                        param_toggle(
+                            &mut cols[2],
+                            setter,
+                            &params.output_limiter_enabled,
+                            "Safety Limiter (-1 dB)",
+                        );
                         cols[2].label("Max Loudness Boost");
                         cols[2].add(widgets::ParamSlider::for_param(
                             &params.loudness_max_boost_db,
@@ -280,13 +286,15 @@ fn draw_model_slot(
             Color32::from_rgb(156, 166, 182)
         };
         ui.label(RichText::new(view.label).strong().color(color));
-        if ui.button("Load...").clicked()
-            && let Some(picked) = rfd::FileDialog::new()
-                .add_filter("NAM Capture", &["nam"])
-                .pick_file()
-        {
-            view.persisted.update(picked.to_string_lossy().into_owned());
-            loader.request_load_model_slot(view.slot, &picked, host_sr);
+        if ui.button("Load...").clicked() {
+            let mut dialog = rfd::FileDialog::new().add_filter("NAM Capture", &["nam"]);
+            if let Some(dir) = default_samples_dir("NAM Captures") {
+                dialog = dialog.set_directory(dir);
+            }
+            if let Some(picked) = dialog.pick_file() {
+                view.persisted.update(picked.to_string_lossy().into_owned());
+                loader.request_load_model_slot(view.slot, &picked, host_sr);
+            }
         }
         if ui.button("Clear").clicked() {
             view.persisted.update(String::new());
@@ -391,13 +399,15 @@ struct IrSlotView<'a> {
 fn draw_ir_slot(ui: &mut egui::Ui, view: IrSlotView<'_>, loader: &LoaderHandle, host_sr: f64) {
     ui.horizontal(|ui| {
         ui.label(RichText::new(view.label).strong());
-        if ui.button("Load IR...").clicked()
-            && let Some(picked) = rfd::FileDialog::new()
-                .add_filter("WAV Impulse Response", &["wav"])
-                .pick_file()
-        {
-            view.persisted.update(picked.to_string_lossy().into_owned());
-            loader.request_load_ir_slot(view.slot, &picked, host_sr.round().max(1.0) as u32);
+        if ui.button("Load IR...").clicked() {
+            let mut dialog = rfd::FileDialog::new().add_filter("WAV Impulse Response", &["wav"]);
+            if let Some(dir) = default_samples_dir("Impulse Responses") {
+                dialog = dialog.set_directory(dir);
+            }
+            if let Some(picked) = dialog.pick_file() {
+                view.persisted.update(picked.to_string_lossy().into_owned());
+                loader.request_load_ir_slot(view.slot, &picked, host_sr.round().max(1.0) as u32);
+            }
         }
         if ui.button("Clear").clicked() {
             view.persisted.update(String::new());
@@ -521,6 +531,12 @@ fn param_toggle(ui: &mut egui::Ui, setter: &ParamSetter, param: &BoolParam, labe
     }
 }
 
+fn default_samples_dir(subdir: &str) -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let dir = Path::new(&home).join("Music/Samples").join(subdir);
+    dir.is_dir().then_some(dir)
+}
+
 fn apply_sound_kit(
     kit: &SoundKitPreset,
     params: &NamPluginParams,
@@ -529,13 +545,18 @@ fn apply_sound_kit(
     host_sr: f64,
 ) {
     params.model_path.update(kit.nam_path.clone());
-    params.ir_path.update(kit.ir_path.clone());
     loader.request_load_model_slot(Slot::A, Path::new(&kit.nam_path), host_sr);
-    loader.request_load_ir_slot(
-        Slot::A,
-        Path::new(&kit.ir_path),
-        host_sr.round().max(1.0) as u32,
-    );
+    if kit.ir_path.trim().is_empty() {
+        params.ir_path.update(String::new());
+        loader.request_unload_ir_slot(Slot::A);
+    } else {
+        params.ir_path.update(kit.ir_path.clone());
+        loader.request_load_ir_slot(
+            Slot::A,
+            Path::new(&kit.ir_path),
+            host_sr.round().max(1.0) as u32,
+        );
+    }
 
     setter.begin_set_parameter(&params.active_slot_b);
     setter.set_parameter(&params.active_slot_b, false);

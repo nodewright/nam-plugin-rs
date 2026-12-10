@@ -95,6 +95,7 @@ struct NamLv2Instance {
     ctrl_ir_auto_bypass: *const f32,
     ctrl_dc_blocker_enabled: *const f32,
     ctrl_bypass: *const f32,
+    ctrl_output_limiter_enabled: *const f32,
 }
 
 impl NamLv2Instance {
@@ -213,6 +214,7 @@ unsafe extern "C" fn instantiate(
         ctrl_ir_auto_bypass: ptr::null(),
         ctrl_dc_blocker_enabled: ptr::null(),
         ctrl_bypass: ptr::null(),
+        ctrl_output_limiter_enabled: ptr::null(),
     });
 
     Box::into_raw(inst).cast()
@@ -241,6 +243,7 @@ unsafe extern "C" fn connect_port(instance: *mut c_void, port: u32, data_locatio
         14 => inst.ctrl_ir_auto_bypass = data_location.cast(),
         15 => inst.ctrl_dc_blocker_enabled = data_location.cast(),
         16 => inst.ctrl_bypass = data_location.cast(),
+        17 => inst.ctrl_output_limiter_enabled = data_location.cast(),
         _ => {}
     }
 }
@@ -312,6 +315,9 @@ unsafe extern "C" fn run(instance: *mut c_void, sample_count: u32) {
         ir_auto_bypass: unsafe { inst.read_ctrl(inst.ctrl_ir_auto_bypass, 1.0) >= 0.5 },
         dc_blocker_enabled: unsafe { inst.read_ctrl(inst.ctrl_dc_blocker_enabled, 1.0) >= 0.5 },
         bypass: unsafe { inst.read_ctrl(inst.ctrl_bypass, 0.0) >= 0.5 },
+        output_limiter_enabled: unsafe {
+            inst.read_ctrl(inst.ctrl_output_limiter_enabled, 1.0) >= 0.5
+        },
         ..DspParams::default()
     };
 

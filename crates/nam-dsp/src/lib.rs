@@ -11,6 +11,7 @@ pub mod engine;
 pub mod gate;
 pub mod ir;
 pub mod loader;
+pub mod safety_limiter;
 
 #[cfg(kani)]
 mod kani_proofs;
@@ -29,3 +30,6 @@ pub use calibration::{
 pub use engine::{DspParams, EngineSnapshot, IrStatus, NamEngine};
 pub use ir::{CabinetIr, IR_PARTITION_SIZE, MAX_IR_SAMPLES};
 pub use loader::{AssetError, AssetKind, LoaderHandle, LoaderStatus, Slot};
+pub use safety_limiter::{
+    SAFETY_CEILING_DB, SAFETY_CEILING_LINEAR, SAFETY_KNEE_START_LINEAR, safety_limit_sample,
+};

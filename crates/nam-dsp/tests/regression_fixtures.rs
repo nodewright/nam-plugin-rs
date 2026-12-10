@@ -48,6 +48,7 @@ struct SoundKitsDoc {
 struct SoundKitEntry {
     id: String,
     nam_path: String,
+    #[serde(default)]
     ir_path: String,
     gate_enabled: bool,
 }
@@ -128,6 +129,7 @@ fn workstation_regression_fixtures_and_kits_match_if_present() {
         gate_enabled: false,
         ir_enabled: false,
         dc_blocker_enabled: false,
+        output_limiter_enabled: false,
         ..DspParams::default()
     };
 
@@ -189,7 +191,7 @@ fn workstation_regression_fixtures_and_kits_match_if_present() {
         );
     }
 
-    // Verify all 5 Sound Kits stay finite and unclipped with full calibrated chain + UPOLA IR.
+    // Verify all Sound Kits stay finite and unclipped with full calibrated chain (+ UPOLA IR when provided).
     if let Some(kits_file) = kits_file.as_deref().filter(|p| p.exists()) {
         let kits_doc: SoundKitsDoc = serde_json::from_reader(BufReader::new(
             File::open(kits_file).expect("open sound kits json"),
@@ -199,12 +201,15 @@ fn workstation_regression_fixtures_and_kits_match_if_present() {
         for kit in &kits_doc.kits {
             let (mut engine, loader) = NamEngine::new(48_000.0, 256);
             loader.request_load_model(&kit.nam_path, 48_000.0);
-            loader.request_load_ir(&kit.ir_path, 48_000);
+            let has_ir = !kit.ir_path.trim().is_empty();
+            if has_ir {
+                loader.request_load_ir(&kit.ir_path, 48_000);
+            }
 
             let deadline = Instant::now() + Duration::from_secs(3);
             while Instant::now() < deadline {
                 let st = loader.status_snapshot();
-                if st.model_summary.is_some() && st.ir_summary.is_some() {
+                if st.model_summary.is_some() && (!has_ir || st.ir_summary.is_some()) {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(5));
@@ -220,10 +225,22 @@ fn workstation_regression_fixtures_and_kits_match_if_present() {
                 engine.process_mono_in_place(chunk, &params);
             }
 
+            let expected_ir_status = if !has_ir {
+                IrStatus::Empty
+            } else if loader
+                .status_snapshot()
+                .model_summary
+                .as_ref()
+                .is_some_and(|m| m.effective_includes_cab)
+            {
+                IrStatus::AutoBypassedAmpCab
+            } else {
+                IrStatus::Active
+            };
             assert_eq!(
                 engine.telemetry().snapshot().ir_status,
-                IrStatus::Active,
-                "expected active IR for kit {}",
+                expected_ir_status,
+                "unexpected IR status for kit {}",
                 kit.id
             );
 
