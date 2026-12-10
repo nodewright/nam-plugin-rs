@@ -12,7 +12,9 @@ use nam_dsp::{
 };
 use nih_plug::prelude::*;
 use nih_plug_egui::egui::{self, Color32, RichText};
-use nih_plug_egui::{create_egui_editor, widgets};
+use nih_plug_egui::widgets;
+
+use crate::gl_editor::create_visibility_gated_editor;
 
 use crate::presets::{SoundKitPreset, load_sound_kits};
 use crate::{NamPluginParams, PersistedPath, PluginInputMode};
@@ -35,7 +37,7 @@ pub fn create_editor(
         selected_kit: None,
     };
 
-    create_egui_editor(
+    create_visibility_gated_editor(
         editor_state,
         local_state,
         |egui_ctx, _| {

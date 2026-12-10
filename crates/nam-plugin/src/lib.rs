@@ -4,6 +4,7 @@
 #![allow(semicolon_in_expressions_from_non_local_macros)]
 
 mod editor;
+pub mod gl_editor;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub mod glibc_compat;
 mod presets;
