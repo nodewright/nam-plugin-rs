@@ -17,6 +17,7 @@ pub struct SoundKitPreset {
     pub name: String,
     pub style: String,
     pub nam_path: String,
+    #[serde(default)]
     pub ir_path: String,
     pub gate_enabled: bool,
 }
@@ -80,6 +81,24 @@ mod tests {
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].id, "01-Clean");
         assert!(!parsed[0].gate_enabled);
+        let _ = std::fs::remove_file(&tmp);
+
+        let full_rig_payload = r#"{
+  "kits": [
+    {
+      "id": "06-Metal-5150-Fortin33",
+      "name": "5150 III + Fortin 33",
+      "style": "Metal Full Rig",
+      "nam_path": "/models/5150.nam",
+      "gate_enabled": true
+    }
+  ]
+}"#;
+        std::fs::write(&tmp, full_rig_payload).expect("write full-rig kits");
+        let full_rig = load_sound_kits_from(&tmp);
+        assert_eq!(full_rig.len(), 1);
+        assert!(full_rig[0].ir_path.is_empty());
+        assert!(full_rig[0].gate_enabled);
         let _ = std::fs::remove_file(&tmp);
     }
 }

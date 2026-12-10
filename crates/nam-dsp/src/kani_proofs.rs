@@ -8,7 +8,9 @@ use crate::calibration::{
     GearType, MAX_TRIM_DB, MIN_TRIM_DB, compute_auto_input_trim_db, compute_auto_loudness_trim_db,
     dc_blocker_pole, resolve_effective_includes_cab, should_auto_bypass_ir,
 };
+use crate::gate::compute_gate_target_gain;
 use crate::ir::fdl_ring_slot;
+use crate::safety_limiter::{SAFETY_CEILING_LINEAR, SAFETY_KNEE_START_LINEAR, safety_limit_sample};
 
 #[kani::proof]
 fn proof_auto_input_trim_bounded_and_finite() {
@@ -141,4 +143,31 @@ fn proof_ir_blend_weight_clamped_and_convex() {
     assert!(w_b >= 0.0 && w_b <= 1.0);
     let sum = w_a + w_b;
     assert!((sum - 1.0).abs() <= 1.0e-6);
+}
+
+#[kani::proof]
+fn proof_noise_gate_target_gain_bounded_and_finite() {
+    let envelope: f32 = kani::any();
+    let open_thresh: f32 = kani::any();
+    let close_thresh: f32 = kani::any();
+    let holding: bool = kani::any();
+
+    let gain = compute_gate_target_gain(envelope, open_thresh, close_thresh, holding);
+    assert!(gain.is_finite());
+    assert!(gain >= 0.0 && gain <= 1.0);
+}
+
+#[kani::proof]
+fn proof_safety_limiter_strictly_bounded_and_transparent() {
+    let sample: f32 = kani::any();
+    let limited = safety_limit_sample(sample);
+    assert!(limited.is_finite());
+    assert!(limited.abs() <= SAFETY_CEILING_LINEAR);
+    if !sample.is_finite() {
+        assert!(limited == 0.0);
+    } else if sample.abs() <= SAFETY_KNEE_START_LINEAR {
+        assert!(limited.to_bits() == sample.to_bits());
+    } else {
+        assert!(limited.is_sign_negative() == sample.is_sign_negative());
+    }
 }

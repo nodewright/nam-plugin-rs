@@ -11,6 +11,7 @@ crate-type = ["cdylib", "lib"]
 workspace = true
 
 [dependencies]
+libm.workspace = true
 nam-dsp = { path = "../nam-dsp" }
 nih_plug.workspace = true
 nih_plug_egui.workspace = true

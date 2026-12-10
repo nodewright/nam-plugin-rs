@@ -83,11 +83,30 @@ tasks:
         (cd dist && sha256sum nam-plugin-rs-v0.1.0-linux-x86_64.tar.gz > SHA256SUMS)
         cat dist/SHA256SUMS
 
+  check:abi:
+    desc: Verify release plugin binaries do not depend on unportable GLIBC 2.40+ symbols
+    cmds:
+      - |
+        set -euo pipefail
+        for bin in \
+          target/bundled/nam_plugin.vst3/Contents/x86_64-linux/nam_plugin.so \
+          target/bundled/nam_plugin.clap \
+          target/release/libnam_lv2.so; do
+          bad=$(objdump -T "$bin" | grep -E 'GLIBC_2\.4[0-9]' || true)
+          if [ -n "$bad" ]; then
+            echo "ERROR: $bin requires unportable GLIBC_2.40+ symbols:" >&2
+            echo "$bad" >&2
+            exit 1
+          fi
+          echo "ABI OK: $bin (no GLIBC_2.40+ symbols)"
+        done
+
   check:
-    desc: Run full verification gate (fmt, lint, test, Kani proofs, release bundle)
+    desc: Run full verification gate (fmt, lint, test, Kani proofs, release bundle, ABI check)
     cmds:
       - task: fmt
       - task: lint
       - task: test
       - task: proof
       - task: bundle
+      - task: check:abi

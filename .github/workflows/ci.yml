@@ -62,6 +62,21 @@ jobs:
           cargo xtask bundle nam_plugin --release
           cargo build --release --package nam-lv2
 
+      - name: Check Flatpak-safe glibc symbol ABI
+        run: |
+          set -euo pipefail
+          for bin in \
+            target/bundled/nam_plugin.vst3/Contents/x86_64-linux/nam_plugin.so \
+            target/bundled/nam_plugin.clap \
+            target/release/libnam_lv2.so; do
+            bad=$(objdump -T "$bin" | grep -E 'GLIBC_2\.4[0-9]' || true)
+            if [ -n "$bad" ]; then
+              echo "ERROR: $bin requires unportable GLIBC_2.40+ symbols:" >&2
+              echo "$bad" >&2
+              exit 1
+            fi
+          done
+
   kani:
     name: Kani Formal Proofs
     runs-on: ubuntu-latest

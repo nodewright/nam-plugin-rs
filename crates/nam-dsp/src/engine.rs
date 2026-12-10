@@ -16,6 +16,7 @@ use crate::ir::CabinetIr;
 use crate::loader::{
     LoadedAsset, LoadedIr, LoadedModel, LoaderHandle, RetiredAsset, Slot, spawn_loader_pair,
 };
+use crate::safety_limiter::safety_limit_sample;
 
 /// Real-time cabinet IR operational state reported lock-free via atomics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,6 +126,7 @@ pub struct DspParams {
     pub cab_filter_enabled: bool,
     pub cab_hpf_hz: f32,
     pub cab_lpf_hz: f32,
+    pub output_limiter_enabled: bool,
 }
 
 impl Default for DspParams {
@@ -148,6 +150,7 @@ impl Default for DspParams {
             cab_filter_enabled: false,
             cab_hpf_hz: DEFAULT_CAB_HPF_HZ,
             cab_lpf_hz: DEFAULT_CAB_LPF_HZ,
+            output_limiter_enabled: true,
         }
     }
 }
@@ -494,6 +497,12 @@ impl NamEngine {
             self.dc_blocker.process_in_place(samples);
         }
 
+        if params.output_limiter_enabled {
+            for s in samples.iter_mut() {
+                *s = safety_limit_sample(*s);
+            }
+        }
+
         let mut out_peak = 0.0_f32;
         for s in samples.iter_mut() {
             if !s.is_finite() {
@@ -586,4 +595,38 @@ pub fn make_ir_from_samples(
     };
     let ir = CabinetIr::from_samples(samples, summary)?;
     Ok(Box::new(LoadedIr { ir }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::safety_limiter::SAFETY_CEILING_LINEAR;
+
+    #[test]
+    fn output_safety_limiter_caps_hot_output_and_bypasses_when_disabled() {
+        let (mut engine, _loader) = NamEngine::new(48_000.0, 64);
+
+        let mut hot_limited = vec![0.9_f32; 64];
+        let params_limited = DspParams {
+            auto_calibrate_input: false,
+            normalize_loudness: false,
+            output_trim_db: 24.0,
+            dc_blocker_enabled: false,
+            output_limiter_enabled: true,
+            ..DspParams::default()
+        };
+        engine.process_mono_in_place(&mut hot_limited, &params_limited);
+        for &s in &hot_limited {
+            assert!(s.abs() <= SAFETY_CEILING_LINEAR);
+        }
+        assert!(engine.telemetry().snapshot().output_peak_linear <= SAFETY_CEILING_LINEAR);
+
+        let mut hot_unclamped = vec![0.9_f32; 64];
+        let params_unclamped = DspParams {
+            output_limiter_enabled: false,
+            ..params_limited
+        };
+        engine.process_mono_in_place(&mut hot_unclamped, &params_unclamped);
+        assert!(hot_unclamped[0] > 10.0);
+    }
 }
