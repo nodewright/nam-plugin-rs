@@ -11,7 +11,7 @@ Workstation evaluation across 1,909 `.nam` captures established zero parse error
 3. TONE3000 `0.7.0` captures leave `includes_cab = null` and encode cab presence in `metadata.gear_type` (`"amp_cab"`), requiring explicit resolution to avoid double-cabbing.
 
 ## Decision
-1. **`N-P0-1` — Standalone Pure-Rust Repo & License:** Host `nam-plugin-rs` at `/home/nanoninja/Documents/code/EpicBlackWolfZ/nam-plugin-rs` under `MIT OR Apache-2.0`, pinning Rust `1.100.1`.
+1. **`N-P0-1` — Standalone Pure-Rust Repo & License:** Host `nam-plugin-rs` at `https://github.com/nodewright/nam-plugin-rs` under `MIT OR Apache-2.0`, pinning Rust `1.100.1`.
 2. **`N-P0-2` — VST3 + CLAP + LV2:** Build VST3 + CLAP via `nih-plug` (`crates/nam-plugin`) AND a pure-Rust `#[repr(C)]` LV2 `cdylib` (`crates/nam-lv2`) sharing the exact `crates/nam-dsp` crate.
 3. **`N-P0-3` — GUI Toolkit:** Use `nih_plug_egui` for the VST3/CLAP editor with native file dialogs (`rfd`), Sound Kit quick-preset selector, live metadata/SR-mismatch badges, and lock-free peak meters.
 4. **`N-P0-4` — Signal Chain & Optional M4 IR Loader:** Implement Noise Gate -> Calibrated Input Trim (`12.5 dBu`) -> `nam-rs 0.5.1` (`fma` + A2 Slimmable) -> Peak-Safe `-18 dB` Loudness Trim -> Optional Single-Slot Zero-Latency Partitioned FFT Cabinet IR (`realfft`, auto-bypassed when `amp_cab`/`includes_cab`) -> 1-pole DC Blocker.

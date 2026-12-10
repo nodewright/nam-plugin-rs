@@ -1,0 +1,31 @@
+nam-plugin-rs — Third-Party Acknowledgments & References
+========================================================
+
+`nam-plugin-rs` is a pure-Rust Neural Amp Modeler plugin suite (`VST3`, `CLAP`,
+and `LV2`) dual-licensed under `MIT OR Apache-2.0`.
+
+## Upstream Projects & Research Attributed
+
+- **`NeuralAmpModelerCore` / Neural Amp Modeler** (MIT License, Steven Atkinson)
+  <https://github.com/sdatkinson/NeuralAmpModelerCore>
+  Original Neural Amp Modeler DSP architecture, `.nam` JSON capture format,
+  WaveNet/LSTM model specifications, `input_level` / `output_level` /
+  `loudness` gain-staging conventions, and Slimmable architecture concepts.
+
+- **`nam-rs`** (<https://crates.io/crates/nam-rs>)
+  Pure-Rust NAM inference engine (`WaveNet`, `LSTM`, `Linear`, `Sequential`,
+  and `0.7.0` `SlimmableContainer` with AVX2/FMA optimization) used directly by
+  `nam-dsp`.
+
+- **`nih-plug` & `nih_plug_egui`** (ISC License, Robbert van der Helm)
+  <https://github.com/robbert-vdh/nih-plug>
+  VST3 and CLAP plugin framework, lock-free parameter automation, MIDI event
+  handling, `nih_plug_xtask` bundler, and `egui` plugin window embedding.
+
+- **DSP, Lock-Free RT & Verification Ecosystem**
+  - [`egui`](https://github.com/emilk/egui) (MIT / Apache-2.0, Emil Ernerfeldt)
+  - [`rtrb`](https://github.com/mgeier/rtrb) (MIT / Apache-2.0) — Wait-free SPSC ring buffers
+  - [`realfft`](https://github.com/HEnquist/realfft) (MIT) — Real-valued FFT for partitioned cabinet convolution
+  - [`assert_no_alloc`](https://github.com/Windfisch/rust-assert-no-alloc) (MIT / Apache-2.0) — Audio-thread allocation enforcement
+  - [`hound`](https://github.com/ruuda/hound) (Apache-2.0), [`rfd`](https://github.com/PolyMeilex/rfd) (MIT / Apache-2.0), `libm`, `serde`, `serde_json`, `sha2`, `thiserror`
+  - [**Kani Rust Verifier**](https://github.com/model-checking/kani) & [**Z3**](https://github.com/Z3Prover/z3) (MIT)

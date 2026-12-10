@@ -48,7 +48,7 @@ tasks:
       - cp crates/nam-lv2/ttl/manifest.ttl crates/nam-lv2/ttl/nam_plugin_rs.ttl ~/.lv2/nam_plugin_rs.lv2/
 
   install:znver2:
-    desc: Install Zen 2 native-tuned VST3, CLAP, and LV2 bundles for Gjallarhorn
+    desc: Install Zen 2 native-tuned VST3, CLAP, and LV2 bundles locally
     deps: [bundle:znver2]
     cmds:
       - mkdir -p ~/.vst3 ~/.clap ~/.lv2/nam_plugin_rs.lv2

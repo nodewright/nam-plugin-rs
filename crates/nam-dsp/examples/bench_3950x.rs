@@ -1,7 +1,7 @@
 use std::error::Error;
 use std::fs::File;
 use std::io::BufReader;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use hound::SampleFormat;
@@ -9,9 +9,18 @@ use nam_dsp::loader::{Slot, load_model_sync};
 use nam_dsp::{CabinetIr, DspParams, NamEngine};
 use serde::Deserialize;
 
-const FIXTURES_PATH: &str = "/home/nanoninja/Music/Templates/nam-regression-fixtures.json";
-const KITS_PATH: &str = "/home/nanoninja/Music/Templates/sound-kits.json";
 const TOTAL_FRAMES_10S: usize = 480_000;
+
+fn resolve_template_json(env_key: &str, filename: &str) -> Result<PathBuf, Box<dyn Error>> {
+    if let Ok(custom) = std::env::var(env_key)
+        && !custom.is_empty()
+    {
+        return Ok(PathBuf::from(custom));
+    }
+    let home = std::env::var("HOME")
+        .map_err(|_| format!("set {env_key} or HOME to locate Music/Templates/{filename}"))?;
+    Ok(PathBuf::from(home).join("Music/Templates").join(filename))
+}
 
 #[derive(Deserialize)]
 struct RegressionDoc {
@@ -119,10 +128,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         "|------------------------------|------|---------|---------|---------|---------|---------|----------|"
     );
 
+    let fixtures_path =
+        resolve_template_json("NAM_REGRESSION_FIXTURES", "nam-regression-fixtures.json")?;
+    let kits_path = resolve_template_json("NAM_SOUND_KITS_PATH", "sound-kits.json")?;
     let fixtures_doc: RegressionDoc =
-        serde_json::from_reader(BufReader::new(File::open(FIXTURES_PATH)?))?;
+        serde_json::from_reader(BufReader::new(File::open(&fixtures_path)?))?;
     let di = read_mono_wav_f32(Path::new(&fixtures_doc.reference_di.path))?;
-    let kits_doc: SoundKitsDoc = serde_json::from_reader(BufReader::new(File::open(KITS_PATH)?))?;
+    let kits_doc: SoundKitsDoc = serde_json::from_reader(BufReader::new(File::open(&kits_path)?))?;
 
     for block_size in [64usize, 128usize] {
         for fixture in &fixtures_doc.fixtures {

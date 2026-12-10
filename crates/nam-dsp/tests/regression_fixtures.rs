@@ -1,6 +1,6 @@
 use std::fs::File;
 use std::io::BufReader;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use hound::SampleFormat;
@@ -9,8 +9,16 @@ use nam_dsp::{DspParams, IrStatus, NamEngine};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-const FIXTURES_PATH: &str = "/home/nanoninja/Music/Templates/nam-regression-fixtures.json";
-const KITS_PATH: &str = "/home/nanoninja/Music/Templates/sound-kits.json";
+fn resolve_template_json(env_key: &str, filename: &str) -> Option<PathBuf> {
+    if let Ok(custom) = std::env::var(env_key)
+        && !custom.is_empty()
+    {
+        return Some(PathBuf::from(custom));
+    }
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(|home| PathBuf::from(home).join("Music/Templates").join(filename))
+}
 
 #[derive(Deserialize)]
 struct RegressionDoc {
@@ -72,16 +80,20 @@ fn pcm_f32_sha256(samples: &[f32]) -> String {
 
 #[test]
 fn workstation_regression_fixtures_and_kits_match_if_present() {
-    let fixtures_file = Path::new(FIXTURES_PATH);
-    if !fixtures_file.exists() {
+    let Some(fixtures_file) =
+        resolve_template_json("NAM_REGRESSION_FIXTURES", "nam-regression-fixtures.json")
+            .filter(|p| p.exists())
+    else {
         eprintln!("skipping workstation fixture check (file absent on host)");
         return;
-    }
+    };
 
     let doc: RegressionDoc = serde_json::from_reader(BufReader::new(
-        File::open(fixtures_file).expect("open fixtures json"),
+        File::open(&fixtures_file).expect("open fixtures json"),
     ))
     .expect("parse fixtures json");
+
+    let kits_file = resolve_template_json("NAM_SOUND_KITS_PATH", "sound-kits.json");
 
     let di_path = Path::new(&doc.reference_di.path);
     if !di_path.exists() {
@@ -143,12 +155,10 @@ fn workstation_regression_fixtures_and_kits_match_if_present() {
     {
         let (mut engine, loader) = NamEngine::new(48_000.0, 256);
         loader.request_load_model(&amp_cab.model_path, 48_000.0);
-        if let Some(first_kit) = Path::new(KITS_PATH).exists().then(|| {
-            serde_json::from_reader::<_, SoundKitsDoc>(BufReader::new(
-                File::open(KITS_PATH).expect("open kits"),
-            ))
-            .expect("parse kits")
-        }) && let Some(kit0) = first_kit.kits.first()
+        if let Some(kits_path) = kits_file.as_deref().filter(|p| p.exists())
+            && let Ok(file) = File::open(kits_path)
+            && let Ok(first_kit) = serde_json::from_reader::<_, SoundKitsDoc>(BufReader::new(file))
+            && let Some(kit0) = first_kit.kits.first()
         {
             loader.request_load_ir(&kit0.ir_path, 48_000);
         }
@@ -171,8 +181,7 @@ fn workstation_regression_fixtures_and_kits_match_if_present() {
     }
 
     // Verify all 5 Sound Kits stay finite and unclipped with full calibrated chain + UPOLA IR.
-    let kits_file = Path::new(KITS_PATH);
-    if kits_file.exists() {
+    if let Some(kits_file) = kits_file.as_deref().filter(|p| p.exists()) {
         let kits_doc: SoundKitsDoc = serde_json::from_reader(BufReader::new(
             File::open(kits_file).expect("open sound kits json"),
         ))

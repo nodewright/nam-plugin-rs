@@ -12,7 +12,7 @@ Pure-Rust **Neural Amp Modeler** audio plugin suite (`VST3`, `CLAP`, and `LV2`) 
   - Real-time `0.7.0` `SlimmableContainer` quality dial (`width` / submodel selection).
 - **Zero-latency partitioned FFT cabinet IR loader (`[M4]`):** Hybrid direct-FIR + `realfft` UPOLA convolver with automatic cab bypass when `gear_type == "amp_cab"` or `includes_cab == true`.
 - **Dual-slot rig, cab EQ & MIDI control (`[NAM-Plus]`):** Independent Model A/B slots (`Slot::{A,B}`) for loudness-matched A/B switching, dual-slot IR blend, `f64`-state 2nd-order Butterworth HPF/LPF cabinet filters (Jury-stable across `8..=384 kHz`), and lock-free MIDI Program Change + CC 20–27 footswitch control.
-- **Release optimization & packaging (`[M5]`):** Fat LTO (`codegen-units = 1`), pinned CCX 3 portable vs `znver2` AVX2/FMA benchmarks (`task bench`), portable release tarball + `SHA256SUMS` (`task package`), and native Zen 2 workstation install (`task install:znver2`).
+- **Release optimization & packaging (`[M5]`):** Fat LTO (`codegen-units = 1`), pinned CCX 3 portable vs `znver2` AVX2/FMA benchmarks (`task bench`), portable release tarball + `SHA256SUMS` (`task package`), and native Zen 2 (`znver2`) installation (`task install:znver2`).
 
 ## Verification & Installation
 ```bash
@@ -20,5 +20,16 @@ task check          # cargo fmt, clippy -D warnings, tests + rt_no_alloc + fixtu
 task bench          # CCX 3 pinned portable vs native znver2 64/128-frame throughput benchmark
 task package        # portable VST3 + CLAP + LV2 release archive & SHA256SUMS under dist/
 task install        # install portable VST3, CLAP, and LV2 bundles into ~/.vst3, ~/.clap, ~/.lv2
-task install:znver2 # install Zen 2 (AVX2+FMA) locally optimized bundles for Gjallarhorn
+task install:znver2 # install Zen 2 (AVX2+FMA) locally optimized bundles
 ```
+
+See [docs/adr/ADR-0001-pure-rust-nam-plugin.md](docs/adr/ADR-0001-pure-rust-nam-plugin.md) for architecture and formal verification details.
+
+## References & Attribution
+
+- [**Neural Amp Modeler (`NeuralAmpModelerCore`)**](https://github.com/sdatkinson/NeuralAmpModelerCore) (MIT, Steven Atkinson) — Original NAM architecture, `.nam` format, calibration conventions, and Slimmable models.
+- [**`nam-rs`**](https://crates.io/crates/nam-rs) — Pure-Rust NAM neural inference library used by `nam-dsp`.
+- [**`nih-plug` & `nih_plug_egui`**](https://github.com/robbert-vdh/nih-plug) (ISC, Robbert van der Helm) — VST3/CLAP framework, `nih_plug_xtask` bundler, and `egui` integration.
+- [**`egui`**](https://github.com/emilk/egui), [**`rtrb`**](https://github.com/mgeier/rtrb), [**`realfft`**](https://github.com/HEnquist/realfft), **`assert_no_alloc`**, **`hound`**, **`rfd`**, and [**Kani**](https://github.com/model-checking/kani) + [**Z3**](https://github.com/Z3Prover/z3).
+
+See [NOTICE](NOTICE) for full third-party acknowledgments. Dual-licensed under MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`).
