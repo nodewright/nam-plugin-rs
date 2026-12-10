@@ -70,12 +70,21 @@ fn read_mono_wav_f32(path: &Path) -> Vec<f32> {
     }
 }
 
+fn hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
 fn pcm_f32_sha256(samples: &[f32]) -> String {
     let mut hasher = Sha256::new();
     for &s in samples {
         hasher.update(s.to_le_bytes());
     }
-    format!("{:x}", hasher.finalize())
+    hex_lower(hasher.finalize().as_slice())
 }
 
 #[test]
@@ -102,7 +111,7 @@ fn workstation_regression_fixtures_and_kits_match_if_present() {
     }
 
     let di_bytes = std::fs::read(di_path).expect("read DI bytes");
-    let di_sha = format!("{:x}", Sha256::digest(&di_bytes));
+    let di_sha = hex_lower(Sha256::digest(&di_bytes).as_slice());
     assert_eq!(di_sha, doc.reference_di.sha256, "DI file digest mismatch");
     let di_samples = read_mono_wav_f32(di_path);
 
