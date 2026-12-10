@@ -1134,13 +1134,20 @@ dependencies = [
 name = "nam_plugin"
 version = "0.1.0"
 dependencies = [
+ "baseview",
+ "crossbeam",
+ "egui_glow",
+ "keyboard-types",
  "libm",
  "nam-dsp",
  "nih_plug",
  "nih_plug_egui",
+ "parking_lot",
+ "raw-window-handle 0.5.2",
  "rfd",
  "serde",
  "serde_json",
+ "x11rb",
 ]
 
 [[package]]
