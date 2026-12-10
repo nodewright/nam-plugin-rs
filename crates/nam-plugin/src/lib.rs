@@ -20,7 +20,7 @@ use nam_dsp::loader::Slot;
 use nam_dsp::{
     DEFAULT_CAB_HPF_HZ, DEFAULT_CAB_LPF_HZ, DEFAULT_LOUDNESS_MAX_BOOST_DB, DspParams, LoaderHandle,
     MAX_CAB_HPF_HZ, MAX_CAB_LPF_HZ, MIN_CAB_HPF_HZ, MIN_CAB_LPF_HZ, NamEngine,
-    SCARLETT_SOLO_3RD_GEN_MAX_DBU,
+    SCARLETT_SOLO_3RD_GEN_MAX_DBU, StereoInputMode,
 };
 use nih_plug::params::persist::PersistentField;
 use nih_plug::prelude::*;
@@ -29,6 +29,72 @@ use nih_plug_egui::EguiState;
 use crate::presets::load_sound_kits;
 
 const OVERRIDE_NONE: i8 = -1;
+
+/// Plugin-level stereo input selector backed by `nih_plug::Enum`.
+#[derive(Enum, PartialEq, Eq, Clone, Copy, Debug)]
+pub enum PluginInputMode {
+    #[name = "Left (Ch 1)"]
+    Left,
+    #[name = "Right (Ch 2)"]
+    Right,
+    #[name = "Sum (L+R)"]
+    SumMono,
+}
+
+impl From<PluginInputMode> for StereoInputMode {
+    fn from(mode: PluginInputMode) -> Self {
+        match mode {
+            PluginInputMode::Left => Self::Left,
+            PluginInputMode::Right => Self::Right,
+            PluginInputMode::SumMono => Self::SumMono,
+        }
+    }
+}
+
+fn format_pan_value(pan: f32) -> String {
+    if pan.abs() < 0.005 {
+        String::from("Center (L+R)")
+    } else if pan < 0.0 {
+        format!("{:.0}% L", -pan * 100.0)
+    } else {
+        format!("{:.0}% R", pan * 100.0)
+    }
+}
+
+fn parse_pan_value(raw: &str) -> Option<f32> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("c")
+        || trimmed.eq_ignore_ascii_case("center")
+        || trimmed.eq_ignore_ascii_case("center (l+r)")
+    {
+        return Some(0.0);
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    if let Some(num) = upper
+        .strip_suffix("% L")
+        .or_else(|| upper.strip_suffix('L'))
+    {
+        let pct = num.trim().parse::<f32>().ok()?;
+        let norm = if pct.abs() > 1.0 { pct / 100.0 } else { pct };
+        return Some((-norm.abs()).clamp(-1.0, 1.0));
+    }
+    if let Some(num) = upper
+        .strip_suffix("% R")
+        .or_else(|| upper.strip_suffix('R'))
+    {
+        let pct = num.trim().parse::<f32>().ok()?;
+        let norm = if pct.abs() > 1.0 { pct / 100.0 } else { pct };
+        return Some(norm.abs().clamp(-1.0, 1.0));
+    }
+    let cleaned = trimmed.trim_end_matches('%').trim();
+    let val = cleaned.parse::<f32>().ok()?;
+    let norm = if trimmed.contains('%') || val.abs() > 1.0 {
+        val / 100.0
+    } else {
+        val
+    };
+    norm.is_finite().then(|| norm.clamp(-1.0, 1.0))
+}
 
 /// Lock-free atomic MIDI override bank + pending Sound Kit recall index.
 #[derive(Debug)]
@@ -262,10 +328,14 @@ pub struct NamPluginParams {
     pub bypass: BoolParam,
     #[id = "slot_b"]
     pub active_slot_b: BoolParam,
+    #[id = "in_mode"]
+    pub input_mode: EnumParam<PluginInputMode>,
     #[id = "in_trim"]
     pub input_trim_db: FloatParam,
     #[id = "out_trim"]
     pub output_trim_db: FloatParam,
+    #[id = "out_pan"]
+    pub output_pan: FloatParam,
     #[id = "auto_cal"]
     pub auto_calibrate_input: BoolParam,
     #[id = "headroom"]
@@ -301,13 +371,14 @@ pub struct NamPluginParams {
 impl Default for NamPluginParams {
     fn default() -> Self {
         Self {
-            editor_state: EguiState::from_size(860, 600),
+            editor_state: EguiState::from_size(860, 635),
             model_path: PersistedPath::new(),
             ir_path: PersistedPath::new(),
             model_b_path: PersistedPath::new(),
             ir_b_path: PersistedPath::new(),
             bypass: BoolParam::new("Bypass", false).make_bypass(),
             active_slot_b: BoolParam::new("Active Slot B", false),
+            input_mode: EnumParam::new("Input Mode", PluginInputMode::Left),
             input_trim_db: FloatParam::new(
                 "Input Trim",
                 0.0,
@@ -330,6 +401,17 @@ impl Default for NamPluginParams {
             .with_unit(" dB")
             .with_step_size(0.1)
             .with_value_to_string(formatters::v2s_f32_rounded(2)),
+            output_pan: FloatParam::new(
+                "Output Pan",
+                0.0,
+                FloatRange::Linear {
+                    min: -1.0,
+                    max: 1.0,
+                },
+            )
+            .with_step_size(0.01)
+            .with_value_to_string(Arc::new(format_pan_value))
+            .with_string_to_value(Arc::new(parse_pan_value)),
             auto_calibrate_input: BoolParam::new("Auto Input Cal", true),
             interface_headroom_dbu: FloatParam::new(
                 "Interface Headroom",
@@ -427,6 +509,7 @@ pub struct NamPlugin {
     seen_ir_rev: u64,
     seen_model_b_rev: u64,
     seen_ir_b_rev: u64,
+    active_input_channels: u32,
     last_host_params: HostParamSnapshot,
 }
 
@@ -447,6 +530,7 @@ impl Default for NamPlugin {
             seen_ir_rev: 0,
             seen_model_b_rev: 0,
             seen_ir_b_rev: 0,
+            active_input_channels: 2,
             last_host_params,
         }
     }
@@ -579,13 +663,18 @@ impl Plugin for NamPlugin {
 
     const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[
         AudioIOLayout {
-            main_input_channels: NonZeroU32::new(1),
-            main_output_channels: NonZeroU32::new(1),
+            main_input_channels: NonZeroU32::new(2),
+            main_output_channels: NonZeroU32::new(2),
             ..AudioIOLayout::const_default()
         },
         AudioIOLayout {
-            main_input_channels: NonZeroU32::new(2),
+            main_input_channels: NonZeroU32::new(1),
             main_output_channels: NonZeroU32::new(2),
+            ..AudioIOLayout::const_default()
+        },
+        AudioIOLayout {
+            main_input_channels: NonZeroU32::new(1),
+            main_output_channels: NonZeroU32::new(1),
             ..AudioIOLayout::const_default()
         },
     ];
@@ -622,10 +711,13 @@ impl Plugin for NamPlugin {
 
     fn initialize(
         &mut self,
-        _audio_io_layout: &AudioIOLayout,
+        audio_io_layout: &AudioIOLayout,
         buffer_config: &BufferConfig,
         _context: &mut impl InitContext<Self>,
     ) -> bool {
+        self.active_input_channels = audio_io_layout
+            .main_input_channels
+            .map_or(0, NonZeroU32::get);
         let sr = f64::from(buffer_config.sample_rate.max(8000.0));
         self.sample_rate_bits.store(sr.to_bits(), Ordering::Relaxed);
         self.engine
@@ -691,8 +783,14 @@ impl Plugin for NamPlugin {
                 cur.slot_b,
                 cur.slot_b != prev.slot_b,
             ),
+            input_mode: if self.active_input_channels <= 1 {
+                StereoInputMode::Left
+            } else {
+                self.params.input_mode.value().into()
+            },
             input_trim_db: self.params.input_trim_db.value(),
             output_trim_db: self.params.output_trim_db.value(),
+            output_pan: self.params.output_pan.value(),
             auto_calibrate_input: self.params.auto_calibrate_input.value(),
             interface_headroom_dbu: self.params.interface_headroom_dbu.value(),
             normalize_loudness: self.params.normalize_loudness.value(),
@@ -825,5 +923,20 @@ mod tests {
         assert!(
             (MidiControlState::resolve_f32(&state.ir_blend_bits, 0.2, true) - 0.2).abs() < 1e-6
         );
+    }
+
+    #[test]
+    fn default_audio_io_layout_is_stereo_for_dual_ear_monitoring() {
+        let default_layout = NamPlugin::AUDIO_IO_LAYOUTS[0];
+        assert_eq!(default_layout.main_input_channels, NonZeroU32::new(2));
+        assert_eq!(default_layout.main_output_channels, NonZeroU32::new(2));
+
+        let params = NamPluginParams::default();
+        assert_eq!(params.input_mode.value(), PluginInputMode::Left);
+        assert!(params.output_pan.value().abs() < 1.0e-6);
+        assert_eq!(format_pan_value(0.0), "Center (L+R)");
+        assert_eq!(parse_pan_value("center"), Some(0.0));
+        assert_eq!(parse_pan_value("50% L"), Some(-0.5));
+        assert_eq!(parse_pan_value("25% R"), Some(0.25));
     }
 }

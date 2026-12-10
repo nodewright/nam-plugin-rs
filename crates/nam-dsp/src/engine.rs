@@ -104,12 +104,43 @@ impl EngineTelemetry {
     }
 }
 
+/// Input channel selector when processing a stereo buffer into the mono amp/cab engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum StereoInputMode {
+    /// Feed left channel (`input_1`) at unity gain (prevents -6 dB drop when `input_2` is silent).
+    #[default]
+    Left = 0,
+    /// Feed right channel (`input_2`) at unity gain.
+    Right = 1,
+    /// Average both stereo inputs (`0.5 * (left + right)`).
+    SumMono = 2,
+}
+
+/// Computes linear `(left, right)` stereo output pan gains in `[0.0, 1.0]`.
+///
+/// Center (`0.0`) and non-finite inputs yield `(1.0, 1.0)` equal dual-mono output
+/// at unity gain so the safety limiter ceiling (`-1.0 dBFS`) is never exceeded.
+#[inline]
+#[must_use]
+pub fn compute_stereo_pan_gains(pan: f32) -> (f32, f32) {
+    if !pan.is_finite() {
+        return (1.0, 1.0);
+    }
+    let p = pan.clamp(-1.0, 1.0);
+    let gain_l = if p > 0.0 { 1.0 - p } else { 1.0 };
+    let gain_r = if p < 0.0 { 1.0 + p } else { 1.0 };
+    (gain_l, gain_r)
+}
+
 /// Copyable per-block processing parameters read cleanly on the RT thread.
 #[derive(Debug, Clone, Copy)]
 pub struct DspParams {
     pub bypass: bool,
+    pub input_mode: StereoInputMode,
     pub input_trim_db: f32,
     pub output_trim_db: f32,
+    pub output_pan: f32,
     pub auto_calibrate_input: bool,
     pub interface_headroom_dbu: f32,
     pub normalize_loudness: bool,
@@ -133,8 +164,10 @@ impl Default for DspParams {
     fn default() -> Self {
         Self {
             bypass: false,
+            input_mode: StereoInputMode::Left,
             input_trim_db: 0.0,
             output_trim_db: 0.0,
+            output_pan: 0.0,
             auto_calibrate_input: true,
             interface_headroom_dbu: SCARLETT_SOLO_3RD_GEN_MAX_DBU,
             normalize_loudness: true,
@@ -516,7 +549,7 @@ impl NamEngine {
         self.telemetry.set_output_peak(out_peak);
     }
 
-    /// Processes stereo buffers (dual-mono or stereo summed DI -> dual-mono output) without allocation.
+    /// Processes stereo buffers (selectable L / R / L+R input -> panned dual-mono output) without allocation.
     #[inline]
     pub fn process_stereo_in_place(
         &mut self,
@@ -526,6 +559,7 @@ impl NamEngine {
     ) {
         let total = left.len().min(right.len());
         let chunk_cap = self.scratch.len().max(1);
+        let (gain_l, gain_r) = compute_stereo_pan_gains(params.output_pan);
         let mut offset = 0;
 
         while offset < total {
@@ -533,15 +567,21 @@ impl NamEngine {
             for i in 0..len {
                 let l = left[offset + i];
                 let r = right[offset + i];
-                self.scratch[i] = 0.5
-                    * ((if l.is_finite() { l } else { 0.0 })
-                        + (if r.is_finite() { r } else { 0.0 }));
+                let l_fin = if l.is_finite() { l } else { 0.0 };
+                let r_fin = if r.is_finite() { r } else { 0.0 };
+                self.scratch[i] = match params.input_mode {
+                    StereoInputMode::Left => l_fin,
+                    StereoInputMode::Right => r_fin,
+                    StereoInputMode::SumMono => 0.5 * (l_fin + r_fin),
+                };
             }
-            // Temporarily process in scratch via raw split borrow avoidance by processing left slice!
-            // Better: copy mono sum directly into `left[offset..offset+len]` and mirror to `right`!
             left[offset..offset + len].copy_from_slice(&self.scratch[..len]);
             self.process_mono_in_place(&mut left[offset..offset + len], params);
-            right[offset..offset + len].copy_from_slice(&left[offset..offset + len]);
+            for i in 0..len {
+                let sample = left[offset + i];
+                left[offset + i] = sample * gain_l;
+                right[offset + i] = sample * gain_r;
+            }
             offset += len;
         }
     }
@@ -628,5 +668,85 @@ mod tests {
         };
         engine.process_mono_in_place(&mut hot_unclamped, &params_unclamped);
         assert!(hot_unclamped[0] > 10.0);
+    }
+
+    #[test]
+    fn stereo_process_preserves_unity_when_only_left_input_driven() {
+        let (mut engine_mono, _l1) = NamEngine::new(48_000.0, 64);
+        let (mut engine_stereo, _l2) = NamEngine::new(48_000.0, 64);
+        let params = DspParams {
+            auto_calibrate_input: false,
+            normalize_loudness: false,
+            dc_blocker_enabled: false,
+            output_limiter_enabled: false,
+            ..DspParams::default()
+        };
+
+        let mut mono_ref = vec![0.25_f32; 64];
+        engine_mono.process_mono_in_place(&mut mono_ref, &params);
+
+        let mut stereo_l = vec![0.25_f32; 64];
+        let mut stereo_r = vec![0.0_f32; 64];
+        engine_stereo.process_stereo_in_place(&mut stereo_l, &mut stereo_r, &params);
+
+        assert!((stereo_l[32] - mono_ref[32]).abs() < 1.0e-6);
+        assert!((stereo_r[32] - mono_ref[32]).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn stereo_process_outputs_both_channels_centered_and_respects_pan_and_input_mode() {
+        let (mut engine, _loader) = NamEngine::new(48_000.0, 64);
+        let base = DspParams {
+            auto_calibrate_input: false,
+            normalize_loudness: false,
+            dc_blocker_enabled: false,
+            output_limiter_enabled: false,
+            ..DspParams::default()
+        };
+
+        // Hard left pan (-1.0) mutes right channel while preserving left at unity.
+        let mut l = vec![0.4_f32; 32];
+        let mut r = vec![0.0_f32; 32];
+        engine.process_stereo_in_place(
+            &mut l,
+            &mut r,
+            &DspParams {
+                output_pan: -1.0,
+                ..base
+            },
+        );
+        assert!((l[16] - 0.4).abs() < 1.0e-6);
+        assert!(r[16].abs() < 1.0e-6);
+
+        // Hard right pan (+1.0) selects right channel when input_mode=Right and mutes left.
+        let mut l2 = vec![0.0_f32; 32];
+        let mut r2 = vec![0.3_f32; 32];
+        engine.process_stereo_in_place(
+            &mut l2,
+            &mut r2,
+            &DspParams {
+                input_mode: StereoInputMode::Right,
+                output_pan: 1.0,
+                ..base
+            },
+        );
+        assert!(l2[16].abs() < 1.0e-6);
+        assert!((r2[16] - 0.3).abs() < 1.0e-6);
+
+        // SumMono averages L+R and non-finite pan safely falls back to Center (1.0, 1.0).
+        let mut l3 = vec![0.4_f32; 32];
+        let mut r3 = vec![0.2_f32; 32];
+        engine.process_stereo_in_place(
+            &mut l3,
+            &mut r3,
+            &DspParams {
+                input_mode: StereoInputMode::SumMono,
+                output_pan: f32::NAN,
+                ..base
+            },
+        );
+        assert!((l3[16] - 0.3).abs() < 1.0e-6);
+        assert!((r3[16] - 0.3).abs() < 1.0e-6);
+        assert_eq!(compute_stereo_pan_gains(f32::NAN), (1.0, 1.0));
     }
 }

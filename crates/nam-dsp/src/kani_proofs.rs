@@ -8,6 +8,7 @@ use crate::calibration::{
     GearType, MAX_TRIM_DB, MIN_TRIM_DB, compute_auto_input_trim_db, compute_auto_loudness_trim_db,
     dc_blocker_pole, resolve_effective_includes_cab, should_auto_bypass_ir,
 };
+use crate::engine::compute_stereo_pan_gains;
 use crate::gate::compute_gate_target_gain;
 use crate::ir::fdl_ring_slot;
 use crate::safety_limiter::{SAFETY_CEILING_LINEAR, SAFETY_KNEE_START_LINEAR, safety_limit_sample};
@@ -169,5 +170,18 @@ fn proof_safety_limiter_strictly_bounded_and_transparent() {
         assert!(limited.to_bits() == sample.to_bits());
     } else {
         assert!(limited.is_sign_negative() == sample.is_sign_negative());
+    }
+}
+
+#[kani::proof]
+fn proof_stereo_pan_gains_bounded_and_finite() {
+    let pan: f32 = kani::any();
+    let (gain_l, gain_r) = compute_stereo_pan_gains(pan);
+    assert!(gain_l.is_finite() && gain_r.is_finite());
+    assert!((0.0..=1.0).contains(&gain_l));
+    assert!((0.0..=1.0).contains(&gain_r));
+    assert!(gain_l == 1.0 || gain_r == 1.0);
+    if !pan.is_finite() || pan == 0.0 {
+        assert!(gain_l == 1.0 && gain_r == 1.0);
     }
 }
