@@ -27,7 +27,9 @@ pub use calibration::{
     compute_auto_loudness_trim_db, db_to_linear, dc_blocker_pole, gear_type_includes_cab,
     is_sample_rate_mismatch, parse_gear_type, should_auto_bypass_ir,
 };
-pub use engine::{DspParams, EngineSnapshot, IrStatus, NamEngine};
+pub use engine::{
+    DspParams, EngineSnapshot, IrStatus, NamEngine, StereoInputMode, compute_stereo_pan_gains,
+};
 pub use ir::{CabinetIr, IR_PARTITION_SIZE, MAX_IR_SAMPLES};
 pub use loader::{AssetError, AssetKind, LoaderHandle, LoaderStatus, Slot};
 pub use safety_limiter::{

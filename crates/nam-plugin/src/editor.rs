@@ -15,7 +15,7 @@ use nih_plug_egui::egui::{self, Color32, RichText};
 use nih_plug_egui::{create_egui_editor, widgets};
 
 use crate::presets::{SoundKitPreset, load_sound_kits};
-use crate::{NamPluginParams, PersistedPath};
+use crate::{NamPluginParams, PersistedPath, PluginInputMode};
 
 struct EditorState {
     kits: Vec<SoundKitPreset>,
@@ -149,6 +149,21 @@ pub fn create_editor(
                             param_toggle(ui, setter, &params.gate_enabled, "Gate");
                             param_toggle(ui, setter, &params.auto_calibrate_input, "Auto Cal dBu");
                         });
+                        cols[0].horizontal(|ui| {
+                            ui.label("Input:");
+                            let cur_mode = params.input_mode.value();
+                            for (mode, label) in [
+                                (PluginInputMode::Left, "L"),
+                                (PluginInputMode::Right, "R"),
+                                (PluginInputMode::SumMono, "L+R"),
+                            ] {
+                                if ui.selectable_label(cur_mode == mode, label).clicked() {
+                                    setter.begin_set_parameter(&params.input_mode);
+                                    setter.set_parameter(&params.input_mode, mode);
+                                    setter.end_set_parameter(&params.input_mode);
+                                }
+                            }
+                        });
                         cols[0].label("Gate Threshold");
                         cols[0].add(widgets::ParamSlider::for_param(
                             &params.gate_threshold_db,
@@ -236,6 +251,25 @@ pub fn create_editor(
                         cols[2].label("Output Trim");
                         cols[2].add(widgets::ParamSlider::for_param(
                             &params.output_trim_db,
+                            setter,
+                        ));
+                        cols[2].horizontal(|ui| {
+                            ui.label("Output Pan");
+                            let cur_pan = params.output_pan.value();
+                            for (val, label, active) in [
+                                (-1.0_f32, "L", cur_pan <= -0.99),
+                                (0.0_f32, "C", cur_pan.abs() < 0.005),
+                                (1.0_f32, "R", cur_pan >= 0.99),
+                            ] {
+                                if ui.selectable_label(active, label).clicked() {
+                                    setter.begin_set_parameter(&params.output_pan);
+                                    setter.set_parameter(&params.output_pan, val);
+                                    setter.end_set_parameter(&params.output_pan);
+                                }
+                            }
+                        });
+                        cols[2].add(widgets::ParamSlider::for_param(
+                            &params.output_pan,
                             setter,
                         ));
                     });
