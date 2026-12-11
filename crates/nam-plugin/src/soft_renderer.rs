@@ -221,21 +221,76 @@ impl SoftRenderer {
 
         let texture = self.textures.get(&mesh.texture_id);
 
-        for tri in mesh.indices.as_chunks::<3>().0 {
-            let (Some(v0), Some(v1), Some(v2)) = (
-                mesh.vertices.get(tri[0] as usize),
-                mesh.vertices.get(tri[1] as usize),
-                mesh.vertices.get(tri[2] as usize),
+        let mut idx = 0_usize;
+        while idx + 2 < mesh.indices.len() {
+            if idx + 5 < mesh.indices.len()
+                && let Some(rect) = try_extract_solid_aa_rect(
+                    &mesh.vertices,
+                    &mesh.indices[idx..idx + 6],
+                    pixels_per_point,
+                )
+            {
+                let tc = texture.map_or([255, 255, 255, 255], |t| {
+                    t.sample_bilinear(rect.uv.x, rect.uv.y)
+                });
+                let sr = mul_gamma_u8(rect.color[0], tc[0]);
+                let sg = mul_gamma_u8(rect.color[1], tc[1]);
+                let sb = mul_gamma_u8(rect.color[2], tc[2]);
+                let sa = mul_gamma_u8(rect.color[3], tc[3]);
+
+                if sa > 0 {
+                    let px0 = ((rect.min_x - 0.5).ceil() as isize).max(clip_x0);
+                    let px1 = ((rect.max_x - 0.5).ceil() as isize).min(clip_x1);
+                    let py0 = ((rect.min_y - 0.5).ceil() as isize).max(clip_y0);
+                    let py1 = ((rect.max_y - 0.5).ceil() as isize).min(clip_y1);
+
+                    if px1 > px0 && py1 > py0 {
+                        let ux0 = px0 as usize;
+                        let ux1 = px1 as usize;
+                        if sa == 255 {
+                            let fill_px = [sb, sg, sr, 255];
+                            for py in py0..py1 {
+                                let row_start = ((py as usize) * w + ux0) * 4;
+                                let row_end = ((py as usize) * w + ux1) * 4;
+                                for px in self.bgra[row_start..row_end].as_chunks_mut::<4>().0 {
+                                    *px = fill_px;
+                                }
+                            }
+                        } else {
+                            for py in py0..py1 {
+                                let row_off = (py as usize) * w;
+                                for px in ux0..ux1 {
+                                    let off = (row_off + px) * 4;
+                                    blend_premul_bgra(&mut self.bgra[off..off + 4], sr, sg, sb, sa);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                idx += 6;
+                continue;
+            }
+
+            let i0 = mesh.indices[idx] as usize;
+            let i1 = mesh.indices[idx + 1] as usize;
+            let i2 = mesh.indices[idx + 2] as usize;
+            idx += 3;
+
+            let (Some(v0), Some(mut v1), Some(mut v2)) = (
+                mesh.vertices.get(i0),
+                mesh.vertices.get(i1),
+                mesh.vertices.get(i2),
             ) else {
                 continue;
             };
 
             let x0 = v0.pos.x * pixels_per_point;
             let y0 = v0.pos.y * pixels_per_point;
-            let x1 = v1.pos.x * pixels_per_point;
-            let y1 = v1.pos.y * pixels_per_point;
-            let x2 = v2.pos.x * pixels_per_point;
-            let y2 = v2.pos.y * pixels_per_point;
+            let mut x1 = v1.pos.x * pixels_per_point;
+            let mut y1 = v1.pos.y * pixels_per_point;
+            let mut x2 = v2.pos.x * pixels_per_point;
+            let mut y2 = v2.pos.y * pixels_per_point;
 
             if !(x0.is_finite()
                 && y0.is_finite()
@@ -247,6 +302,18 @@ impl SoftRenderer {
                 continue;
             }
 
+            let mut area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+            if area.abs() < 1.0e-5 {
+                continue;
+            }
+            if area < 0.0 {
+                std::mem::swap(&mut v1, &mut v2);
+                std::mem::swap(&mut x1, &mut x2);
+                std::mem::swap(&mut y1, &mut y2);
+                area = -area;
+            }
+            let inv_area = 1.0 / area;
+
             let min_x = (x0.min(x1).min(x2).floor() as isize).max(clip_x0);
             let min_y = (y0.min(y1).min(y2).floor() as isize).max(clip_y0);
             let max_x = (x0.max(x1).max(x2).ceil() as isize).min(clip_x1);
@@ -256,11 +323,9 @@ impl SoftRenderer {
                 continue;
             }
 
-            let area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
-            if area.abs() < 1.0e-5 {
-                continue;
-            }
-            let inv_area = 1.0 / area;
+            let tl0 = is_top_left_edge(x1, y1, x2, y2);
+            let tl1 = is_top_left_edge(x2, y2, x0, y0);
+            let tl2 = is_top_left_edge(x0, y0, x1, y1);
 
             let same_color = v0.color == v1.color && v1.color == v2.color;
             let same_uv = v0.uv == v1.uv && v1.uv == v2.uv;
@@ -283,10 +348,10 @@ impl SoftRenderer {
                     let row_off = (py as usize) * w;
                     for px in min_x..max_x {
                         let cx = px as f32 + 0.5;
-                        let w0 = ((x1 - cx) * (y2 - cy) - (y1 - cy) * (x2 - cx)) * inv_area;
-                        let w1 = ((x2 - cx) * (y0 - cy) - (y2 - cy) * (x0 - cx)) * inv_area;
-                        let w2 = ((x0 - cx) * (y1 - cy) - (y0 - cy) * (x1 - cx)) * inv_area;
-                        if w0 >= -1.0e-4 && w1 >= -1.0e-4 && w2 >= -1.0e-4 {
+                        let e0 = (x2 - x1) * (cy - y1) - (y2 - y1) * (cx - x1);
+                        let e1 = (x0 - x2) * (cy - y2) - (y0 - y2) * (cx - x2);
+                        let e2 = (x1 - x0) * (cy - y0) - (y1 - y0) * (cx - x0);
+                        if edge_inside(e0, tl0) && edge_inside(e1, tl1) && edge_inside(e2, tl2) {
                             let off = (row_off + px as usize) * 4;
                             blend_premul_bgra(&mut self.bgra[off..off + 4], sr, sg, sb, sa);
                         }
@@ -304,16 +369,16 @@ impl SoftRenderer {
                 let row_off = (py as usize) * w;
                 for px in min_x..max_x {
                     let cx = px as f32 + 0.5;
-                    let w0 = ((x1 - cx) * (y2 - cy) - (y1 - cy) * (x2 - cx)) * inv_area;
-                    let w1 = ((x2 - cx) * (y0 - cy) - (y2 - cy) * (x0 - cx)) * inv_area;
-                    let w2 = ((x0 - cx) * (y1 - cy) - (y0 - cy) * (x1 - cx)) * inv_area;
-                    if w0 < -1.0e-4 || w1 < -1.0e-4 || w2 < -1.0e-4 {
+                    let e0 = (x2 - x1) * (cy - y1) - (y2 - y1) * (cx - x1);
+                    let e1 = (x0 - x2) * (cy - y2) - (y0 - y2) * (cx - x2);
+                    let e2 = (x1 - x0) * (cy - y0) - (y1 - y0) * (cx - x0);
+                    if !(edge_inside(e0, tl0) && edge_inside(e1, tl1) && edge_inside(e2, tl2)) {
                         continue;
                     }
 
-                    let b0 = w0.max(0.0);
-                    let b1 = w1.max(0.0);
-                    let b2 = w2.max(0.0);
+                    let b0 = (e0 * inv_area).max(0.0);
+                    let b1 = (e1 * inv_area).max(0.0);
+                    let b2 = (e2 * inv_area).max(0.0);
                     let bsum = (b0 + b1 + b2).max(1.0e-6);
                     let ib0 = b0 / bsum;
                     let ib1 = b1 / bsum;
@@ -346,6 +411,122 @@ impl SoftRenderer {
             }
         }
     }
+}
+
+struct SolidAaRect {
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+    color: [u8; 4],
+    uv: egui::Pos2,
+}
+
+fn try_extract_solid_aa_rect(
+    vertices: &[egui::epaint::Vertex],
+    indices: &[u32],
+    pixels_per_point: f32,
+) -> Option<SolidAaRect> {
+    if indices.len() < 6 {
+        return None;
+    }
+
+    let first = vertices.get(indices[0] as usize)?;
+    let color = first.color;
+    let uv = first.uv;
+    if !uv.x.is_finite() || !uv.y.is_finite() {
+        return None;
+    }
+
+    let mut pts = [(0.0_f32, 0.0_f32); 6];
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+
+    for (slot, &vi) in pts.iter_mut().zip(&indices[..6]) {
+        let v = vertices.get(vi as usize)?;
+        if v.color != color || v.uv != uv {
+            return None;
+        }
+        let sx = v.pos.x * pixels_per_point;
+        let sy = v.pos.y * pixels_per_point;
+        if !sx.is_finite() || !sy.is_finite() {
+            return None;
+        }
+        *slot = (sx, sy);
+        min_x = min_x.min(sx);
+        min_y = min_y.min(sy);
+        max_x = max_x.max(sx);
+        max_y = max_y.max(sy);
+    }
+
+    let bbox_w = max_x - min_x;
+    let bbox_h = max_y - min_y;
+    let bbox_area = bbox_w * bbox_h;
+    if !bbox_area.is_finite() || bbox_area <= 1.0e-3 || bbox_w <= 1.0e-3 || bbox_h <= 1.0e-3 {
+        return None;
+    }
+
+    let mut masks = [0_u8; 2];
+    for (tri_idx, chunk) in pts.as_chunks::<3>().0.iter().enumerate() {
+        let mut mask = 0_u8;
+        for &(x, y) in chunk {
+            let near_left = (x - min_x).abs() <= 1.0e-3;
+            let near_right = (x - max_x).abs() <= 1.0e-3;
+            let near_top = (y - min_y).abs() <= 1.0e-3;
+            let near_bottom = (y - max_y).abs() <= 1.0e-3;
+            let bit = match (near_left, near_right, near_top, near_bottom) {
+                (true, false, true, false) => 0b0001,
+                (false, true, true, false) => 0b0010,
+                (false, true, false, true) => 0b0100,
+                (true, false, false, true) => 0b1000,
+                _ => return None,
+            };
+            mask |= bit;
+        }
+        if mask.count_ones() != 3 {
+            return None;
+        }
+        masks[tri_idx] = mask;
+    }
+
+    if (masks[0] | masks[1]) != 0b1111 {
+        return None;
+    }
+    let shared = masks[0] & masks[1];
+    if shared != 0b0101 && shared != 0b1010 {
+        return None;
+    }
+
+    let area0 = ((pts[1].0 - pts[0].0) * (pts[2].1 - pts[0].1)
+        - (pts[1].1 - pts[0].1) * (pts[2].0 - pts[0].0))
+        .abs();
+    let area1 = ((pts[4].0 - pts[3].0) * (pts[5].1 - pts[3].1)
+        - (pts[4].1 - pts[3].1) * (pts[5].0 - pts[3].0))
+        .abs();
+    if ((area0 + area1) - bbox_area).abs() > bbox_area * 0.01 {
+        return None;
+    }
+
+    Some(SolidAaRect {
+        min_x,
+        min_y,
+        max_x,
+        max_y,
+        color: color.to_array(),
+        uv,
+    })
+}
+
+#[inline]
+fn is_top_left_edge(ax: f32, ay: f32, bx: f32, by: f32) -> bool {
+    by < ay || ((ay - by).abs() < 1.0e-5 && bx > ax)
+}
+
+#[inline]
+fn edge_inside(e: f32, top_left: bool) -> bool {
+    if top_left { e >= 0.0 } else { e > 0.0 }
 }
 
 #[inline]
@@ -477,6 +658,86 @@ mod tests {
         assert_eq!(&bgra2[center..center + 4], &[200, 120, 40, 255]);
 
         renderer.free_texture(tex_id);
+    }
+
+    #[test]
+    fn semi_transparent_quad_has_no_diagonal_double_blend_seam() {
+        let mut renderer = SoftRenderer::new();
+        let bg = Color32::from_rgb(20, 20, 20);
+        let fill = Color32::from_rgba_premultiplied(100, 60, 40, 128);
+
+        // 1. Axis-aligned solid semi-transparent quad (fast path).
+        let mut rect_mesh = Mesh::default();
+        rect_mesh.colored_vertex(Pos2::new(2.0, 2.0), fill);
+        rect_mesh.colored_vertex(Pos2::new(14.0, 2.0), fill);
+        rect_mesh.colored_vertex(Pos2::new(14.0, 14.0), fill);
+        rect_mesh.colored_vertex(Pos2::new(2.0, 14.0), fill);
+        rect_mesh.add_triangle(0, 1, 2);
+        rect_mesh.add_triangle(0, 2, 3);
+
+        let rect_prims = [ClippedPrimitive {
+            clip_rect: Rect::from_min_max(Pos2::ZERO, Pos2::new(16.0, 16.0)),
+            primitive: Primitive::Mesh(rect_mesh),
+        }];
+        let bgra_rect = renderer.render(16, 16, bg, 1.0, &rect_prims);
+        let expected_px = bgra_rect[(2 * 16 + 2) * 4..(2 * 16 + 2) * 4 + 4].to_vec();
+        assert_ne!(expected_px, [20, 20, 20, 255]);
+        for y in 2..14 {
+            for x in 2..14 {
+                let off = (y * 16 + x) * 4;
+                assert_eq!(
+                    &bgra_rect[off..off + 4],
+                    expected_px.as_slice(),
+                    "rect fast path pixel mismatch at ({x}, {y})"
+                );
+            }
+        }
+
+        // 2. General 2-triangle quad with distinct UVs (forces top-left triangle rule)
+        // whose shared diagonal (2,2)->(14,14) hits pixel centers (2.5,2.5)..(13.5,13.5).
+        let mut tri_mesh = Mesh {
+            vertices: vec![
+                egui::epaint::Vertex {
+                    pos: Pos2::new(2.0, 2.0),
+                    uv: Pos2::new(0.0, 0.0),
+                    color: fill,
+                },
+                egui::epaint::Vertex {
+                    pos: Pos2::new(14.0, 2.0),
+                    uv: Pos2::new(1.0, 0.0),
+                    color: fill,
+                },
+                egui::epaint::Vertex {
+                    pos: Pos2::new(14.0, 14.0),
+                    uv: Pos2::new(1.0, 1.0),
+                    color: fill,
+                },
+                egui::epaint::Vertex {
+                    pos: Pos2::new(2.0, 14.0),
+                    uv: Pos2::new(0.0, 1.0),
+                    color: fill,
+                },
+            ],
+            ..Default::default()
+        };
+        tri_mesh.add_triangle(0, 1, 2);
+        tri_mesh.add_triangle(0, 2, 3);
+
+        let tri_prims = [ClippedPrimitive {
+            clip_rect: Rect::from_min_max(Pos2::ZERO, Pos2::new(16.0, 16.0)),
+            primitive: Primitive::Mesh(tri_mesh),
+        }];
+        let bgra_tri = renderer.render(16, 16, bg, 1.0, &tri_prims);
+        for y in 2..14 {
+            for x in 2..14 {
+                let off = (y * 16 + x) * 4;
+                assert_eq!(
+                    &bgra_tri[off..off + 4],
+                    expected_px.as_slice(),
+                    "triangle top-left fill seam/gap at ({x}, {y})"
+                );
+            }
+        }
     }
 
     #[test]
