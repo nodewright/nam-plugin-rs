@@ -1,36 +1,44 @@
-//! Visibility-gated OpenGL `egui` editor backed by `baseview` + `egui_glow`.
+//! Visibility-gated `egui` editor backed by `baseview`.
 //!
-//! Workaround for Carla / XWayland + NVIDIA explicit-sync hangs:
-//! - Sets `vsync: false` on `baseview::gl::GlConfig` because `baseview`'s X11 event loop
-//!   already paces frames with a 15 ms timer.
-//! - Queries X11 `MapState::VIEWABLE` via pure-Rust `x11rb` before rendering or calling
-//!   `glXSwapBuffers`, skipping all OpenGL calls while the host has unmapped/hidden the window
-//!   via `XUnmapWindow` without tearing down `IPlugView`.
-//! - Forces a redraw on hidden -> viewable transitions and destroys the GL painter cleanly
-//!   while the context is current on `WindowEvent::WillClose`.
+//! - On Linux: uses pure-Rust software rendering ([`crate::soft_renderer::SoftRenderer`])
+//!   and X11 `PutImage` via `x11rb` with `gl_config: None`, completely eliminating GLX /
+//!   `libGLX_nvidia` / DRI3 `drm_syncobj_array_wait_timeout` deadlocks when hosts destroy
+//!   and respawn embedded editor windows.
+//! - On non-Linux (macOS/Windows): uses `egui_glow` over `baseview`'s OpenGL context
+//!   (`vsync: false`) gated on window size/visibility.
 
 use std::any::Any;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+#[cfg(not(target_os = "linux"))]
 use baseview::gl::GlConfig;
 use baseview::{
     Event, EventStatus, MouseButton, MouseEvent, PhySize, ScrollDelta, Size, Window, WindowEvent,
     WindowHandle, WindowHandler, WindowOpenOptions, WindowScalePolicy,
 };
 use crossbeam::atomic::AtomicCell;
+#[cfg(not(target_os = "linux"))]
 use egui_glow::Painter;
+#[cfg(not(target_os = "linux"))]
 use egui_glow::glow::{self, HasContext as _};
 use keyboard_types::{Code, Key, KeyState, Modifiers};
 use nih_plug::prelude::{Editor, GuiContext, ParamSetter, ParentWindowHandle};
 use nih_plug_egui::EguiState;
-use nih_plug_egui::egui::{self, Color32, Context, FullOutput, Pos2, Rect, Rgba, pos2, vec2};
+#[cfg(not(target_os = "linux"))]
+use nih_plug_egui::egui::Rgba;
+use nih_plug_egui::egui::{self, Color32, Context, FullOutput, Pos2, Rect, pos2, vec2};
 use parking_lot::RwLock;
 use raw_window_handle::{HasRawWindowHandle, RawWindowHandle};
 
-/// Tracks X11 visibility transitions so hidden windows skip all GL swaps and
-/// hidden -> viewable transitions always force at least one immediate frame.
+#[cfg(target_os = "linux")]
+use crate::soft_renderer::{SoftRenderer, compute_strip_rows};
+
+const STEADY_REPAINT_INTERVAL: Duration = Duration::from_millis(32);
+
+/// Tracks window visibility transitions so hidden windows skip all rendering/presents
+/// and hidden -> viewable transitions always force an immediate frame.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct VisibilityRenderGate {
     was_viewable: bool,
@@ -56,11 +64,20 @@ impl VisibilityRenderGate {
     }
 }
 
-/// Returns the OpenGL context config used by the plugin editor (`vsync: false`
-/// so `baseview`'s 15 ms timer never blocks `glXSwapBuffers` on DRI3/XWayland).
+/// Returns the `gl_config` passed to `baseview::WindowOpenOptions`.
+///
+/// On Linux this returns `None` so X11/XWayland never initializes GLX or touches
+/// `drm_syncobj`. On macOS/Windows it returns a `vsync: false` 3.2 core context.
+#[cfg(target_os = "linux")]
 #[must_use]
-pub fn editor_gl_config() -> GlConfig {
-    GlConfig {
+pub const fn open_options_gl_config() -> Option<baseview::gl::GlConfig> {
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+#[must_use]
+pub fn open_options_gl_config() -> Option<GlConfig> {
+    Some(GlConfig {
         version: (3, 2),
         red_bits: 8,
         blue_bits: 8,
@@ -73,10 +90,10 @@ pub fn editor_gl_config() -> GlConfig {
         double_buffer: true,
         vsync: false,
         ..GlConfig::default()
-    }
+    })
 }
 
-/// Creates a visibility-gated OpenGL `egui` editor for `nih-plug`.
+/// Creates a visibility-gated `egui` editor for `nih-plug`.
 pub fn create_visibility_gated_editor<T, B, U>(
     egui_state: Arc<EguiState>,
     user_state: T,
@@ -97,7 +114,7 @@ where
     ))
 }
 
-/// Variant exposing the rendered frame counter for live X11 hide/reopen tests.
+/// Variant exposing the rendered frame counter for live X11 hide/reopen/respawn tests.
 #[must_use]
 pub fn create_visibility_gated_editor_with_counter<T, B, U>(
     egui_state: Arc<EguiState>,
@@ -185,7 +202,7 @@ where
             title: String::from("NAM-RS"),
             size: Size::new(f64::from(unscaled_width), f64::from(unscaled_height)),
             scale: scale_policy,
-            gl_config: Some(editor_gl_config()),
+            gl_config: open_options_gl_config(),
         };
 
         let window = Window::open_parented(
@@ -247,23 +264,79 @@ impl Drop for GlEditorHandle {
 }
 
 #[cfg(target_os = "linux")]
-struct X11VisibilityProbe {
+struct X11SoftPresenter {
     conn: Option<x11rb::rust_connection::RustConnection>,
     child_xid: u32,
+    gc: u32,
+    depth: u8,
+    max_request_bytes: usize,
+    prev_bgra: Vec<u8>,
+    present_count: u64,
 }
 
 #[cfg(target_os = "linux")]
-impl X11VisibilityProbe {
+impl X11SoftPresenter {
     fn new(window: &Window<'_>) -> Self {
+        use x11rb::connection::{Connection as _, RequestConnection as _};
+        use x11rb::protocol::xproto::{ConnectionExt as _, CreateGCAux};
+
         let child_xid = match window.raw_window_handle() {
             RawWindowHandle::Xlib(handle) => u32::try_from(handle.window).unwrap_or(0),
             RawWindowHandle::Xcb(handle) => handle.window,
             _ => 0,
         };
-        let conn = x11rb::rust_connection::RustConnection::connect(None)
-            .ok()
-            .map(|(conn, _screen)| conn);
-        Self { conn, child_xid }
+
+        let Ok((conn, _screen)) = x11rb::rust_connection::RustConnection::connect(None) else {
+            return Self {
+                conn: None,
+                child_xid,
+                gc: 0,
+                depth: 24,
+                max_request_bytes: 65_536,
+                prev_bgra: Vec::new(),
+                present_count: 0,
+            };
+        };
+
+        let max_request_bytes = conn.maximum_request_bytes();
+        let depth = if child_xid != 0 {
+            conn.get_geometry(child_xid)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map_or(24, |g| g.depth)
+        } else {
+            24
+        };
+
+        let gc = if child_xid != 0 {
+            match conn.generate_id() {
+                Ok(id) => {
+                    if conn
+                        .create_gc(id, child_xid, &CreateGCAux::new().graphics_exposures(0))
+                        .is_ok()
+                    {
+                        id
+                    } else {
+                        0
+                    }
+                }
+                Err(_) => 0,
+            }
+        } else {
+            0
+        };
+
+        let _ = conn.flush();
+
+        Self {
+            conn: Some(conn),
+            child_xid,
+            gc,
+            depth,
+            max_request_bytes,
+            prev_bgra: Vec::new(),
+            present_count: 0,
+        }
     }
 
     fn is_viewable(&self) -> bool {
@@ -280,40 +353,105 @@ impl X11VisibilityProbe {
                 Err(_) => false,
             };
         }
-        true
+        false
     }
 
-    fn drawable_exists(&self) -> bool {
-        use x11rb::protocol::xproto::ConnectionExt as _;
+    fn present(&mut self, width: u32, height: u32, bgra: &[u8], force_full: bool) -> bool {
+        use x11rb::connection::Connection as _;
+        use x11rb::protocol::xproto::{ConnectionExt as _, ImageFormat};
 
-        if let Some(conn) = &self.conn
-            && self.child_xid != 0
-        {
-            return match conn.get_window_attributes(self.child_xid) {
-                Ok(cookie) => cookie.reply().is_ok(),
-                Err(_) => false,
-            };
+        let expected = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4);
+        if width == 0 || height == 0 || bgra.len() != expected {
+            return false;
+        }
+        let Some(conn) = &self.conn else {
+            return false;
+        };
+        if self.child_xid == 0 || self.gc == 0 {
+            return false;
+        }
+
+        self.present_count = self.present_count.wrapping_add(1);
+        let mut do_full = force_full || self.present_count.is_multiple_of(30);
+        if self.prev_bgra.len() != bgra.len() {
+            self.prev_bgra.resize(bgra.len(), 0);
+            do_full = true;
+        }
+
+        let strip_rows = compute_strip_rows(width, self.max_request_bytes);
+        let row_bytes = (width as usize) * 4;
+        let mut uploaded = false;
+
+        let mut y = 0_u32;
+        while y < height {
+            let strip_h = (height - y).min(strip_rows);
+            let start = (y as usize) * row_bytes;
+            let end = start + (strip_h as usize) * row_bytes;
+
+            if do_full || self.prev_bgra[start..end] != bgra[start..end] {
+                if conn
+                    .put_image(
+                        ImageFormat::Z_PIXMAP,
+                        self.child_xid,
+                        self.gc,
+                        width as u16,
+                        strip_h as u16,
+                        0,
+                        y as i16,
+                        0,
+                        self.depth,
+                        &bgra[start..end],
+                    )
+                    .is_err()
+                {
+                    return false;
+                }
+                self.prev_bgra[start..end].copy_from_slice(&bgra[start..end]);
+                uploaded = true;
+            }
+
+            y += strip_h;
+        }
+
+        if uploaded {
+            let _ = conn.flush();
         }
         true
     }
+
+    fn free_resources(&mut self) {
+        use x11rb::connection::Connection as _;
+        use x11rb::protocol::xproto::ConnectionExt as _;
+
+        if let Some(conn) = &self.conn
+            && self.gc != 0
+        {
+            let _ = conn.free_gc(self.gc);
+            let _ = conn.flush();
+            self.gc = 0;
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for X11SoftPresenter {
+    fn drop(&mut self) {
+        self.free_resources();
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct RenderBackend {
+    renderer: SoftRenderer,
+    presenter: X11SoftPresenter,
 }
 
 #[cfg(not(target_os = "linux"))]
-struct X11VisibilityProbe;
-
-#[cfg(not(target_os = "linux"))]
-impl X11VisibilityProbe {
-    fn new(_window: &Window<'_>) -> Self {
-        Self
-    }
-
-    const fn is_viewable(&self) -> bool {
-        true
-    }
-
-    const fn drawable_exists(&self) -> bool {
-        true
-    }
+struct RenderBackend {
+    glow_context: Option<Arc<glow::Context>>,
+    painter: Option<Painter>,
 }
 
 struct GlEguiWindow<T> {
@@ -328,17 +466,18 @@ struct GlEguiWindow<T> {
     pointer_pos_in_points: Option<Pos2>,
     current_cursor_icon: baseview::MouseCursor,
 
-    glow_context: Option<Arc<glow::Context>>,
-    painter: Option<Painter>,
-    visibility: X11VisibilityProbe,
+    backend: RenderBackend,
     render_gate: VisibilityRenderGate,
     rendered_frames: Arc<AtomicU64>,
+    dirty_input_pending: bool,
+    force_full_present: bool,
+    last_render: Option<Instant>,
 
     physical_size: PhySize,
     scale_policy: WindowScalePolicy,
     pixels_per_point: f32,
     points_per_pixel: f32,
-    bg_color: Rgba,
+    bg_color: Color32,
 }
 
 impl<T> GlEguiWindow<T>
@@ -357,8 +496,7 @@ where
         gui_context: Arc<dyn GuiContext>,
         rendered_frames: Arc<AtomicU64>,
     ) -> Self {
-        let visibility = X11VisibilityProbe::new(window);
-        let (glow_context, painter) = init_gl_painter(window);
+        let (backend, max_texture_side) = init_backend(window);
         let egui_ctx = Context::default();
 
         let pixels_per_point = match scale_policy {
@@ -386,7 +524,7 @@ where
         let viewport_id = egui::ViewportId::default();
 
         let mut egui_input = egui::RawInput {
-            max_texture_side: painter.as_ref().map(Painter::max_texture_side),
+            max_texture_side,
             screen_rect: Some(screen_rect),
             ..Default::default()
         };
@@ -409,16 +547,17 @@ where
             egui_input,
             pointer_pos_in_points: None,
             current_cursor_icon: baseview::MouseCursor::Default,
-            glow_context,
-            painter,
-            visibility,
+            backend,
             render_gate: VisibilityRenderGate::new(),
             rendered_frames,
+            dirty_input_pending: true,
+            force_full_present: true,
+            last_render: None,
             physical_size,
             scale_policy,
             pixels_per_point,
             points_per_pixel,
-            bg_color: Rgba::from(Color32::from_rgb(17, 20, 26)),
+            bg_color: Color32::from_rgb(17, 20, 26),
         }
     }
 
@@ -428,10 +567,58 @@ where
         self.egui_input.modifiers.command = !(*modifiers & Modifiers::CONTROL).is_empty();
     }
 
-    fn render_frame(&mut self, window: &Window<'_>, full_output: &mut FullOutput) {
+    #[cfg(target_os = "linux")]
+    fn is_window_viewable(&self) -> bool {
+        self.backend.presenter.is_viewable()
+            && self.physical_size.width > 0
+            && self.physical_size.height > 0
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn is_window_viewable(&self) -> bool {
+        self.physical_size.width > 0 && self.physical_size.height > 0
+    }
+
+    #[cfg(target_os = "linux")]
+    fn render_and_present(&mut self, _window: &Window<'_>, full_output: &mut FullOutput) {
+        let shapes = std::mem::take(&mut full_output.shapes);
+        let textures_delta = &mut full_output.textures_delta;
+
+        for (id, image_delta) in &textures_delta.set {
+            self.backend.renderer.set_texture(*id, image_delta);
+        }
+
+        let clipped_primitives = self.egui_ctx.tessellate(shapes, self.pixels_per_point);
+        let width = self.physical_size.width;
+        let height = self.physical_size.height;
+        let force_full = std::mem::take(&mut self.force_full_present);
+        let bgra = self.backend.renderer.render(
+            width,
+            height,
+            self.bg_color,
+            self.pixels_per_point,
+            &clipped_primitives,
+        );
+
+        let ok = self
+            .backend
+            .presenter
+            .present(width, height, bgra, force_full);
+
+        for id in textures_delta.free.drain(..) {
+            self.backend.renderer.free_texture(id);
+        }
+
+        if ok {
+            self.rendered_frames.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn render_and_present(&mut self, window: &Window<'_>, full_output: &mut FullOutput) {
         let (Some(glow), Some(painter), Some(gl_ctx)) = (
-            self.glow_context.as_ref(),
-            self.painter.as_mut(),
+            self.backend.glow_context.as_ref(),
+            self.backend.painter.as_mut(),
             window.gl_context(),
         ) else {
             return;
@@ -439,15 +626,11 @@ where
 
         let shapes = std::mem::take(&mut full_output.shapes);
         let textures_delta = &mut full_output.textures_delta;
+        let bg = Rgba::from(self.bg_color);
 
         unsafe {
             gl_ctx.make_current();
-            glow.clear_color(
-                self.bg_color.r(),
-                self.bg_color.g(),
-                self.bg_color.b(),
-                self.bg_color.a(),
-            );
+            glow.clear_color(bg.r(), bg.g(), bg.b(), bg.a());
             glow.clear(glow::COLOR_BUFFER_BIT);
         }
 
@@ -469,6 +652,26 @@ where
         }
         self.rendered_frames.fetch_add(1, Ordering::Release);
     }
+
+    #[cfg(target_os = "linux")]
+    fn cleanup_on_close(&mut self, _window: &Window<'_>) {
+        self.backend.presenter.free_resources();
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn cleanup_on_close(&mut self, window: &Window<'_>) {
+        if let (Some(mut painter), Some(gl_ctx)) =
+            (self.backend.painter.take(), window.gl_context())
+        {
+            unsafe {
+                gl_ctx.make_current();
+            }
+            painter.destroy();
+            unsafe {
+                gl_ctx.make_not_current();
+            }
+        }
+    }
 }
 
 impl<T> WindowHandler for GlEguiWindow<T>
@@ -476,15 +679,18 @@ where
     T: 'static + Send + Sync,
 {
     fn on_frame(&mut self, window: &mut Window) {
-        let viewable = self.visibility.is_viewable()
-            && self.physical_size.width > 0
-            && self.physical_size.height > 0;
+        let viewable = self.is_window_viewable();
         let was_viewable = self.render_gate.was_viewable;
+        let timer_due = self
+            .last_render
+            .is_none_or(|prev| prev.elapsed() >= STEADY_REPAINT_INTERVAL);
+        let repaint_due = self.dirty_input_pending || timer_due;
 
-        if !self.render_gate.should_render(viewable, true) {
+        if !self.render_gate.should_render(viewable, repaint_due) {
             return;
         }
         if !was_viewable {
+            self.force_full_present = true;
             self.egui_ctx.request_repaint();
         }
 
@@ -500,7 +706,9 @@ where
         (self.update)(&self.egui_ctx, &setter, &mut self.user_state.write());
 
         let mut full_output = self.egui_ctx.end_pass();
-        self.render_frame(window, &mut full_output);
+        self.render_and_present(window, &mut full_output);
+        self.last_render = Some(Instant::now());
+        self.dirty_input_pending = false;
 
         let cursor_icon = translate_cursor_icon(full_output.platform_output.cursor_icon);
         if self.current_cursor_icon != cursor_icon {
@@ -512,67 +720,73 @@ where
 
     fn on_event(&mut self, window: &mut Window, event: Event) -> EventStatus {
         match &event {
-            Event::Mouse(mouse) => match mouse {
-                MouseEvent::CursorMoved {
-                    position,
-                    modifiers,
-                } => {
-                    self.update_modifiers(modifiers);
-                    let pos = pos2(position.x as f32, position.y as f32);
-                    self.pointer_pos_in_points = Some(pos);
-                    self.egui_input.events.push(egui::Event::PointerMoved(pos));
-                }
-                MouseEvent::ButtonPressed { button, modifiers } => {
-                    self.update_modifiers(modifiers);
-                    if let (Some(pos), Some(btn)) =
-                        (self.pointer_pos_in_points, translate_mouse_button(*button))
-                    {
-                        self.egui_input.events.push(egui::Event::PointerButton {
-                            pos,
-                            button: btn,
-                            pressed: true,
+            Event::Mouse(mouse) => {
+                self.dirty_input_pending = true;
+                match mouse {
+                    MouseEvent::CursorMoved {
+                        position,
+                        modifiers,
+                    } => {
+                        self.update_modifiers(modifiers);
+                        let pos = pos2(position.x as f32, position.y as f32);
+                        self.pointer_pos_in_points = Some(pos);
+                        self.egui_input.events.push(egui::Event::PointerMoved(pos));
+                    }
+                    MouseEvent::ButtonPressed { button, modifiers } => {
+                        self.update_modifiers(modifiers);
+                        if let (Some(pos), Some(btn)) =
+                            (self.pointer_pos_in_points, translate_mouse_button(*button))
+                        {
+                            self.egui_input.events.push(egui::Event::PointerButton {
+                                pos,
+                                button: btn,
+                                pressed: true,
+                                modifiers: self.egui_input.modifiers,
+                            });
+                        }
+                    }
+                    MouseEvent::ButtonReleased { button, modifiers } => {
+                        self.update_modifiers(modifiers);
+                        if let (Some(pos), Some(btn)) =
+                            (self.pointer_pos_in_points, translate_mouse_button(*button))
+                        {
+                            self.egui_input.events.push(egui::Event::PointerButton {
+                                pos,
+                                button: btn,
+                                pressed: false,
+                                modifiers: self.egui_input.modifiers,
+                            });
+                        }
+                    }
+                    MouseEvent::WheelScrolled { delta, modifiers } => {
+                        self.update_modifiers(modifiers);
+                        let (unit, mut scroll) = match delta {
+                            ScrollDelta::Lines { x, y } => {
+                                (egui::MouseWheelUnit::Line, vec2(*x, *y))
+                            }
+                            ScrollDelta::Pixels { x, y } => (
+                                egui::MouseWheelUnit::Point,
+                                vec2(*x, *y) * self.points_per_pixel,
+                            ),
+                        };
+                        if cfg!(target_os = "macos") {
+                            scroll.x *= -1.0;
+                        }
+                        self.egui_input.events.push(egui::Event::MouseWheel {
+                            unit,
+                            delta: scroll,
                             modifiers: self.egui_input.modifiers,
                         });
                     }
-                }
-                MouseEvent::ButtonReleased { button, modifiers } => {
-                    self.update_modifiers(modifiers);
-                    if let (Some(pos), Some(btn)) =
-                        (self.pointer_pos_in_points, translate_mouse_button(*button))
-                    {
-                        self.egui_input.events.push(egui::Event::PointerButton {
-                            pos,
-                            button: btn,
-                            pressed: false,
-                            modifiers: self.egui_input.modifiers,
-                        });
+                    MouseEvent::CursorLeft => {
+                        self.pointer_pos_in_points = None;
+                        self.egui_input.events.push(egui::Event::PointerGone);
                     }
+                    _ => {}
                 }
-                MouseEvent::WheelScrolled { delta, modifiers } => {
-                    self.update_modifiers(modifiers);
-                    let (unit, mut scroll) = match delta {
-                        ScrollDelta::Lines { x, y } => (egui::MouseWheelUnit::Line, vec2(*x, *y)),
-                        ScrollDelta::Pixels { x, y } => (
-                            egui::MouseWheelUnit::Point,
-                            vec2(*x, *y) * self.points_per_pixel,
-                        ),
-                    };
-                    if cfg!(target_os = "macos") {
-                        scroll.x *= -1.0;
-                    }
-                    self.egui_input.events.push(egui::Event::MouseWheel {
-                        unit,
-                        delta: scroll,
-                        modifiers: self.egui_input.modifiers,
-                    });
-                }
-                MouseEvent::CursorLeft => {
-                    self.pointer_pos_in_points = None;
-                    self.egui_input.events.push(egui::Event::PointerGone);
-                }
-                _ => {}
-            },
+            }
             Event::Keyboard(key_event) => {
+                self.dirty_input_pending = true;
                 let pressed = key_event.state == KeyState::Down;
                 match key_event.code {
                     Code::ShiftLeft | Code::ShiftRight => {
@@ -637,6 +851,8 @@ where
                         vp.native_pixels_per_point = Some(self.pixels_per_point);
                         vp.inner_rect = Some(screen_rect);
                     }
+                    self.dirty_input_pending = true;
+                    self.force_full_present = true;
                 }
                 WindowEvent::Focused => {
                     self.egui_input
@@ -645,6 +861,8 @@ where
                     if let Some(vp) = self.egui_input.viewports.get_mut(&self.viewport_id) {
                         vp.focused = Some(true);
                     }
+                    self.dirty_input_pending = true;
+                    self.force_full_present = true;
                 }
                 WindowEvent::Unfocused => {
                     self.egui_input
@@ -655,18 +873,7 @@ where
                     }
                 }
                 WindowEvent::WillClose => {
-                    if let (Some(mut painter), Some(gl_ctx)) =
-                        (self.painter.take(), window.gl_context())
-                        && self.visibility.drawable_exists()
-                    {
-                        unsafe {
-                            gl_ctx.make_current();
-                        }
-                        painter.destroy();
-                        unsafe {
-                            gl_ctx.make_not_current();
-                        }
-                    }
+                    self.cleanup_on_close(window);
                 }
             },
         }
@@ -674,9 +881,27 @@ where
     }
 }
 
-fn init_gl_painter(window: &Window<'_>) -> (Option<Arc<glow::Context>>, Option<Painter>) {
+#[cfg(target_os = "linux")]
+fn init_backend(window: &Window<'_>) -> (RenderBackend, Option<usize>) {
+    (
+        RenderBackend {
+            renderer: SoftRenderer::new(),
+            presenter: X11SoftPresenter::new(window),
+        },
+        Some(4096),
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+fn init_backend(window: &Window<'_>) -> (RenderBackend, Option<usize>) {
     let Some(gl_ctx) = window.gl_context() else {
-        return (None, None);
+        return (
+            RenderBackend {
+                glow_context: None,
+                painter: None,
+            },
+            None,
+        );
     };
     unsafe {
         gl_ctx.make_current();
@@ -686,10 +911,17 @@ fn init_gl_painter(window: &Window<'_>) -> (Option<Arc<glow::Context>>, Option<P
         glow::Context::from_loader_function(|symbol| gl_ctx.get_proc_address(symbol))
     });
     let painter = Painter::new(Arc::clone(&glow_context), "", None, true).ok();
+    let max_tex = painter.as_ref().map(Painter::max_texture_side);
     unsafe {
         gl_ctx.make_not_current();
     }
-    (Some(glow_context), painter)
+    (
+        RenderBackend {
+            glow_context: Some(glow_context),
+            painter,
+        },
+        max_tex,
+    )
 }
 
 fn calculate_screen_rect(physical_size: PhySize, points_per_pixel: f32) -> Rect {
@@ -827,7 +1059,7 @@ mod tests {
         assert!(!gate.should_render(true, false));
         assert!(gate.should_render(true, true));
 
-        // Closing in Carla unmaps parent -> gate immediately blocks all GL swaps.
+        // Closing in Carla unmaps parent -> gate immediately blocks all presents.
         assert!(!gate.should_render(false, true));
         assert!(!gate.should_render(false, true));
 
@@ -835,11 +1067,9 @@ mod tests {
         assert!(gate.should_render(true, false));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
-    fn gl_config_disables_vsync_for_timer_paced_baseview() {
-        let cfg = editor_gl_config();
-        assert!(!cfg.vsync);
-        assert!(cfg.double_buffer);
-        assert_eq!(cfg.version, (3, 2));
+    fn linux_disables_glx_to_avoid_nvidia_xwayland_syncobj_deadlock() {
+        assert!(open_options_gl_config().is_none());
     }
 }
