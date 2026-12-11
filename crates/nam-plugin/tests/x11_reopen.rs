@@ -6,10 +6,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use nam_plugin::gl_editor::create_visibility_gated_editor_with_counter;
-use nih_plug::prelude::{GuiContext, ParamPtr, ParentWindowHandle, PluginApi};
+use nih_plug::prelude::{Editor, GuiContext, ParamPtr, ParentWindowHandle, PluginApi};
 use nih_plug::wrapper::state::PluginState;
 use nih_plug_egui::EguiState;
 use nih_plug_egui::egui::{self, Color32, RichText};
+use parking_lot::Mutex;
 use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::{
     ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, ImageFormat, WindowClass,
@@ -279,41 +280,59 @@ fn destroy_and_respawn_editor_renders_non_black_across_three_sessions() {
             bad_states.push(format!("session {session}: geom={}x{}", g.width, g.height));
         }
 
-        match conn
-            .get_image(ImageFormat::Z_PIXMAP, child_xid, 100, 100, 16, 16, !0)
-            .map(|c| c.reply())
-        {
-            Ok(Ok(img)) => {
-                let matching_bgra = img
-                    .data
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .filter(|px| {
-                        px[0].abs_diff(200) <= 2
-                            && px[1].abs_diff(120) <= 2
-                            && px[2].abs_diff(40) <= 2
-                    })
-                    .count();
-                let first_px = img.data.get(0..12).unwrap_or(&[]);
-                eprintln!(
-                    "[session {session}] get_image len={}, matching_bgra_pixels={matching_bgra}/256, first_bytes={first_px:02x?}",
-                    img.data.len()
-                );
-                if matching_bgra == 256 {
-                    non_black_sessions += 1;
-                } else {
-                    black_sessions.push((session, matching_bgra, first_px.to_vec()));
+        let mut session_ok = true;
+        for (region_name, rx, ry) in [("upper", 100_i16, 100_i16), ("lower", 400_i16, 520_i16)] {
+            match conn
+                .get_image(ImageFormat::Z_PIXMAP, child_xid, rx, ry, 16, 16, !0)
+                .map(|c| c.reply())
+            {
+                Ok(Ok(img)) => {
+                    let matching_bgra = img
+                        .data
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .filter(|px| {
+                            px[0].abs_diff(200) <= 2
+                                && px[1].abs_diff(120) <= 2
+                                && px[2].abs_diff(40) <= 2
+                        })
+                        .count();
+                    let first_px = img.data.get(0..12).unwrap_or(&[]);
+                    eprintln!(
+                        "[session {session}] {region_name}({rx},{ry}) len={}, matching_bgra_pixels={matching_bgra}/256, first_bytes={first_px:02x?}",
+                        img.data.len()
+                    );
+                    if matching_bgra != 256 {
+                        session_ok = false;
+                        black_sessions.push((
+                            session,
+                            region_name,
+                            matching_bgra,
+                            first_px.to_vec(),
+                        ));
+                    }
+                }
+                Ok(Err(err)) => {
+                    session_ok = false;
+                    eprintln!("[session {session}] get_image {region_name} X11 error: {err:?}");
+                    bad_states.push(format!(
+                        "session {session}: get_image {region_name} reply error: {err:?}"
+                    ));
+                }
+                Err(err) => {
+                    session_ok = false;
+                    eprintln!(
+                        "[session {session}] get_image {region_name} connection error: {err:?}"
+                    );
+                    bad_states.push(format!(
+                        "session {session}: get_image {region_name} conn error: {err:?}"
+                    ));
                 }
             }
-            Ok(Err(err)) => {
-                eprintln!("[session {session}] get_image X11 error: {err:?}");
-                bad_states.push(format!("session {session}: get_image reply error: {err:?}"));
-            }
-            Err(err) => {
-                eprintln!("[session {session}] get_image connection error: {err:?}");
-                bad_states.push(format!("session {session}: get_image conn error: {err:?}"));
-            }
+        }
+        if session_ok {
+            non_black_sessions += 1;
         }
 
         // Exact JUCE ~VST3PluginWindow() -> XEmbedComponent::removeClient() teardown sequence:
@@ -336,6 +355,248 @@ fn destroy_and_respawn_editor_renders_non_black_across_three_sessions() {
     assert!(bad_states.is_empty(), "bad window state(s): {bad_states:?}");
     assert_eq!(
         non_black_sessions, 5,
-        "expected all 5 sessions to render BGRA [200, 120, 40], mismatched={black_sessions:?}"
+        "expected all 5 sessions to render BGRA [200, 120, 40] in both upper & lower regions, mismatched={black_sessions:?}"
     );
+}
+
+struct ResizableGuiContext {
+    editor: Arc<Mutex<Box<dyn Editor>>>,
+    host_xid: u32,
+    resize_requests: AtomicU64,
+}
+
+impl GuiContext for ResizableGuiContext {
+    fn plugin_api(&self) -> PluginApi {
+        PluginApi::Vst3
+    }
+
+    fn request_resize(&self) -> bool {
+        let (w, h) = self.editor.lock().size();
+        if let Ok((conn, _)) = x11rb::rust_connection::RustConnection::connect(None) {
+            let _ =
+                conn.configure_window(self.host_xid, &ConfigureWindowAux::new().width(w).height(h));
+            if let Ok(Ok(tree)) = conn.query_tree(self.host_xid).map(|c| c.reply()) {
+                for child_xid in tree.children {
+                    let _ = conn
+                        .configure_window(child_xid, &ConfigureWindowAux::new().width(w).height(h));
+                }
+            }
+            let _ = conn.flush();
+            let _ = conn.get_input_focus().map(|c| c.reply());
+        }
+        self.resize_requests.fetch_add(1, Ordering::Release);
+        true
+    }
+
+    unsafe fn raw_begin_set_parameter(&self, _param: ParamPtr) {}
+
+    unsafe fn raw_set_parameter_normalized(&self, _param: ParamPtr, _normalized: f32) {}
+
+    unsafe fn raw_end_set_parameter(&self, _param: ParamPtr) {}
+
+    fn get_state(&self) -> PluginState {
+        PluginState {
+            version: String::new(),
+            params: BTreeMap::new(),
+            fields: BTreeMap::new(),
+        }
+    }
+
+    fn set_state(&self, _state: PluginState) {}
+}
+
+#[test]
+#[ignore = "requires live X11/XWayland display"]
+fn host_container_resize_larger_and_smaller_updates_child_and_renders_full_bounds() {
+    let (conn, screen_num) = x11rb::rust_connection::RustConnection::connect(None)
+        .expect("connect to live X11/XWayland display");
+    let screen = &conn.setup().roots[screen_num];
+    let root_xid = screen.root;
+    let root_depth = screen.root_depth;
+    let root_visual = screen.root_visual;
+    let black_pixel = screen.black_pixel;
+
+    let top_window = conn.generate_id().expect("allocate top window id");
+    conn.create_window(
+        root_depth,
+        top_window,
+        root_xid,
+        0,
+        0,
+        860,
+        635,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        root_visual,
+        &CreateWindowAux::new().background_pixel(black_pixel),
+    )
+    .expect("create top window");
+    conn.map_window(top_window).expect("map top window");
+
+    let host_xid = conn.generate_id().expect("allocate host window id");
+    conn.create_window(
+        root_depth,
+        host_xid,
+        root_xid,
+        0,
+        0,
+        860,
+        635,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        root_visual,
+        &CreateWindowAux::new()
+            .background_pixel(black_pixel)
+            .override_redirect(1),
+    )
+    .expect("create host window");
+    conn.reparent_window(host_xid, top_window, 0, 0)
+        .expect("reparent host into top");
+    conn.map_window(host_xid).expect("map host window");
+    conn.flush().expect("flush setup");
+    let _ = conn.get_input_focus().expect("sync setup").reply();
+
+    let rendered_frames = Arc::new(AtomicU64::new(0));
+    let editor = Arc::new(Mutex::new(create_visibility_gated_editor_with_counter(
+        EguiState::from_size(860, 635),
+        (),
+        |_, _| {},
+        |ctx, _, _| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::default().fill(Color32::from_rgb(40, 120, 200)))
+                .show(ctx, |ui| {
+                    ui.label(RichText::new("Resize Check").color(Color32::WHITE));
+                });
+        },
+        Arc::clone(&rendered_frames),
+    )));
+
+    let gui_ctx = Arc::new(ResizableGuiContext {
+        editor: Arc::clone(&editor),
+        host_xid,
+        resize_requests: AtomicU64::new(0),
+    });
+
+    let handle = editor.lock().spawn(
+        ParentWindowHandle::X11Window(host_xid),
+        Arc::clone(&gui_ctx) as Arc<dyn GuiContext>,
+    );
+
+    let init_deadline = Instant::now() + Duration::from_secs(3);
+    while rendered_frames.load(Ordering::Acquire) < 5 {
+        assert!(Instant::now() < init_deadline, "initial frames timed out");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    let tree = conn
+        .query_tree(host_xid)
+        .expect("query_tree host")
+        .reply()
+        .expect("query_tree reply");
+    let child_xid = *tree.children.first().expect("host should have child_xid");
+
+    // 1. Simulate WM maximizing JucePluginWindow (top_window -> 1280x800).
+    let base_frames_big = rendered_frames.load(Ordering::Acquire);
+    conn.configure_window(
+        top_window,
+        &ConfigureWindowAux::new().width(1280).height(800),
+    )
+    .expect("maximize top_window");
+    conn.flush().expect("flush maximize");
+    let _ = conn.get_input_focus().expect("sync maximize").reply();
+
+    let big_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let geom = conn
+            .get_geometry(child_xid)
+            .ok()
+            .and_then(|c| c.reply().ok());
+        if geom.is_some_and(|g| g.width == 1280 && g.height == 800)
+            && rendered_frames.load(Ordering::Acquire) >= base_frames_big + 3
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < big_deadline,
+            "timed out waiting for child resize to 1280x800 (geom={geom:?}, resize_requests={})",
+            gui_ctx.resize_requests.load(Ordering::Acquire)
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    let img_big = conn
+        .get_image(ImageFormat::Z_PIXMAP, child_xid, 1180, 720, 16, 16, !0)
+        .expect("get_image maximized region")
+        .reply()
+        .expect("get_image maximized reply");
+    let big_matches = img_big
+        .data
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| {
+            px[0].abs_diff(200) <= 2 && px[1].abs_diff(120) <= 2 && px[2].abs_diff(40) <= 2
+        })
+        .count();
+    assert_eq!(
+        big_matches, 256,
+        "maximized bottom-right (1180,720) must render fill color, got {big_matches}/256"
+    );
+
+    // 2. Simulate shrinking top_window smaller than default (540x380).
+    let base_frames_small = rendered_frames.load(Ordering::Acquire);
+    conn.configure_window(
+        top_window,
+        &ConfigureWindowAux::new().width(540).height(380),
+    )
+    .expect("shrink top_window");
+    conn.flush().expect("flush shrink");
+    let _ = conn.get_input_focus().expect("sync shrink").reply();
+
+    let small_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let geom = conn
+            .get_geometry(child_xid)
+            .ok()
+            .and_then(|c| c.reply().ok());
+        if geom.is_some_and(|g| g.width == 540 && g.height == 380)
+            && rendered_frames.load(Ordering::Acquire) >= base_frames_small + 3
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < small_deadline,
+            "timed out waiting for child shrink to 540x380 (geom={geom:?}, resize_requests={})",
+            gui_ctx.resize_requests.load(Ordering::Acquire)
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    let img_small = conn
+        .get_image(ImageFormat::Z_PIXMAP, child_xid, 480, 320, 16, 16, !0)
+        .expect("get_image shrunk region")
+        .reply()
+        .expect("get_image shrunk reply");
+    let small_matches = img_small
+        .data
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| {
+            px[0].abs_diff(200) <= 2 && px[1].abs_diff(120) <= 2 && px[2].abs_diff(40) <= 2
+        })
+        .count();
+    assert_eq!(
+        small_matches, 256,
+        "shrunk corner (480,320) must render fill color, got {small_matches}/256"
+    );
+
+    let _ = conn.unmap_window(child_xid);
+    let _ = conn.reparent_window(child_xid, root_xid, 0, 0);
+    let _ = conn.flush();
+    let _ = conn.get_input_focus().map(|c| c.reply());
+    drop(handle);
+    let _ = conn.destroy_window(host_xid);
+    let _ = conn.destroy_window(top_window);
+    let _ = conn.flush();
 }
