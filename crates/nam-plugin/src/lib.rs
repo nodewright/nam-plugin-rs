@@ -8,6 +8,7 @@ pub mod gl_editor;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub mod glibc_compat;
 mod presets;
+pub mod soft_renderer;
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub use glibc_compat::{__wrap_acosf, __wrap_atan2f, __wrap_log10f};

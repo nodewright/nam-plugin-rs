@@ -13,7 +13,6 @@ workspace = true
 [dependencies]
 baseview.workspace = true
 crossbeam.workspace = true
-egui_glow.workspace = true
 keyboard-types.workspace = true
 libm.workspace = true
 nam-dsp = { path = "../nam-dsp" }
@@ -27,3 +26,6 @@ serde_json.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 x11rb.workspace = true
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+egui_glow.workspace = true
