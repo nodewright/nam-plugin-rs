@@ -17,7 +17,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [workspace.dependencies]
 assert_no_alloc = "1.1.2"
-baseview = { git = "https://github.com/RustAudio/baseview.git", rev = "9a0b42c09d712777b2edb4c5e0cb6baf21e988f0", features = ["opengl"] }
+baseview = { git = "https://github.com/RustAudio/baseview.git", rev = "a6fd6fffdad08ccdfa7a196adfafcaebc6f0c994", features = ["opengl"] }
 crossbeam = "0.8"
 egui_glow = { version = "0.31", features = ["x11"] }
 hound = "3.5.1"
