@@ -27,7 +27,7 @@ nam-rs = { version = "0.5.1", features = ["fma"] }
 nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git", rev = "de421011f41a6d10fc8c7a6084e4f4dee0143683" }
 nih_plug_egui = { git = "https://github.com/robbert-vdh/nih-plug.git", rev = "de421011f41a6d10fc8c7a6084e4f4dee0143683" }
 nih_plug_xtask = { git = "https://github.com/robbert-vdh/nih-plug.git", rev = "de421011f41a6d10fc8c7a6084e4f4dee0143683" }
-parking_lot = "0.12"
+parking_lot = "0.13"
 raw-window-handle = "0.5"
 realfft = "3.5.1"
 rfd = "0.18.0"
