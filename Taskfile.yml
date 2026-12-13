@@ -77,7 +77,7 @@ tasks:
         cp target/bundled/nam_plugin.clap "$stage/clap/"
         cp target/release/libnam_lv2.so "$stage/lv2/nam_plugin_rs.lv2/nam_plugin_rs.so"
         cp crates/nam-lv2/ttl/manifest.ttl crates/nam-lv2/ttl/nam_plugin_rs.ttl "$stage/lv2/nam_plugin_rs.lv2/"
-        cp README.md LICENSE-MIT LICENSE-APACHE "$stage/"
+        cp README.md NOTICE LICENSE-MIT LICENSE-APACHE LICENSE-GPL-3.0 "$stage/"
         tar -C dist -czf dist/nam-plugin-rs-v0.1.0-linux-x86_64.tar.gz nam-plugin-rs-v0.1.0-linux-x86_64
         rm -rf "$stage"
         (cd dist && sha256sum nam-plugin-rs-v0.1.0-linux-x86_64.tar.gz > SHA256SUMS)

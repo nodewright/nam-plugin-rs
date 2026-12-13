@@ -1,8 +1,10 @@
 nam-plugin-rs — Third-Party Acknowledgments & References
 ========================================================
 
-`nam-plugin-rs` is a pure-Rust Neural Amp Modeler plugin suite (`VST3`, `CLAP`,
-and `LV2`) dual-licensed under `MIT OR Apache-2.0`.
+`nam-plugin-rs` source code and compiled `CLAP`/`LV2` plugin binaries are dual-licensed
+under `MIT OR Apache-2.0` (`LICENSE-MIT`, `LICENSE-APACHE`). Compiled `.vst3`
+plugin binaries built via `nih-plug` link `robbert-vdh/vst3-sys` (`GPLv3`) and are
+therefore distributed under `GPL-3.0-or-later` (`LICENSE-GPL-3.0`).
 
 ## Upstream Projects & Research Attributed
 
@@ -21,6 +23,10 @@ and `LV2`) dual-licensed under `MIT OR Apache-2.0`.
   <https://github.com/robbert-vdh/nih-plug>
   VST3 and CLAP plugin framework, lock-free parameter automation, MIDI event
   handling, `nih_plug_xtask` bundler, and `egui` plugin window embedding.
+- **`vst3-sys`** (GPLv3 License, transitive dependency via `nih-plug` VST3 export)
+  <https://github.com/robbert-vdh/vst3-sys>
+  Pure-Rust COM bindings for the VST3 API; governs distributed `.vst3` binaries
+  under `GPL-3.0-or-later` (`LICENSE-GPL-3.0`).
 
 - **DSP, Lock-Free RT & Verification Ecosystem**
   - [`egui`](https://github.com/emilk/egui) (MIT / Apache-2.0, Emil Ernerfeldt)
