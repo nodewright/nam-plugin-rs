@@ -32,4 +32,11 @@ See [docs/adr/ADR-0001-pure-rust-nam-plugin.md](docs/adr/ADR-0001-pure-rust-nam-
 - [**`nih-plug` & `nih_plug_egui`**](https://github.com/robbert-vdh/nih-plug) (ISC, Robbert van der Helm) — VST3/CLAP framework, `nih_plug_xtask` bundler, and `egui` integration.
 - [**`egui`**](https://github.com/emilk/egui), [**`rtrb`**](https://github.com/mgeier/rtrb), [**`realfft`**](https://github.com/HEnquist/realfft), **`assert_no_alloc`**, **`hound`**, **`rfd`**, and [**Kani**](https://github.com/model-checking/kani) + [**Z3**](https://github.com/Z3Prover/z3).
 
-See [NOTICE](NOTICE) for full third-party acknowledgments. Dual-licensed under MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`).
+See [NOTICE](NOTICE) for full third-party acknowledgments.
+
+## Licensing & Trademarks
+
+- **Source code, `CLAP`, and `LV2` binaries** are dual-licensed under **`MIT OR Apache-2.0`** ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)).
+- **Compiled `.vst3` binaries** link `robbert-vdh/vst3-sys` (`GPLv3`), so distributed `.vst3` plugin binaries are governed by **`GPL-3.0-or-later`** ([LICENSE-GPL-3.0](LICENSE-GPL-3.0)).
+
+`nam-plugin-rs` is an independent community Rust implementation and is not affiliated with, endorsed by, or sponsored by Steven Atkinson / Neural Amp Modeler, Steinberg Media Technologies GmbH, or Focusrite Audio Engineering Ltd. "VST" is a trademark of Steinberg Media Technologies GmbH, registered in Europe and other countries. "Focusrite" and "Scarlett" are registered trademarks of Focusrite Audio Engineering Ltd., referenced strictly for input headroom calibration compatibility.
