@@ -1152,7 +1152,7 @@ dependencies = [
  "nih_plug",
  "nih_plug_egui",
  "parking_lot 0.13.0",
- "raw-window-handle 0.5.2",
+ "raw-window-handle 0.6.2",
  "rfd",
  "serde",
  "serde_json",
